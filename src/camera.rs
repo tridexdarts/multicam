@@ -293,6 +293,15 @@ fn who_holds(dev: &str) -> Vec<String> {
     v
 }
 
+/// Tatsächliche Länge eines MJPEG-Frames: bis zum letzten EOI-Marker (FF D9). Treiber liefern oft den
+/// kompletten, mit Nullen aufgefüllten Puffer (sizeimage), was die Datenrate massiv überschätzen würde.
+fn jpeg_used_len(d: &[u8]) -> usize {
+    if d.len() < 4 {
+        return d.len();
+    }
+    d.windows(2).rposition(|w| w == [0xFF, 0xD9]).map(|p| p + 2).unwrap_or(d.len())
+}
+
 fn yuyv_to_rgb(src: &[u8], w: u32, h: u32) -> Vec<u8> {
     let n = (w * h) as usize;
     let mut out = vec![0u8; n * 3];
@@ -432,9 +441,10 @@ fn run_capture(shared: Arc<CamShared>, req: (u32, u32, u32), open_lock: Arc<Mute
             let res = buf.resolution();
             let (bw, bh) = (res.width(), res.height());
             let data = buf.buffer();
+            let used = if buf.source_frame_format() == FrameFormat::MJPEG { jpeg_used_len(data) } else { data.len() };
             let (rgb, payload_known) = match buf.source_frame_format() {
                 FrameFormat::MJPEG => {
-                    match image::load_from_memory_with_format(data, image::ImageFormat::Jpeg) {
+                    match image::load_from_memory_with_format(&data[..used], image::ImageFormat::Jpeg) {
                         Ok(img) => (Some(img.to_rgb8()), true),
                         Err(_) => (None, true),
                     }
@@ -447,7 +457,7 @@ fn run_capture(shared: Arc<CamShared>, req: (u32, u32, u32), open_lock: Arc<Mute
                 }
                 _ => (None, false),
             };
-            meter.add(if payload_known { data.len() } else { 0 });
+            meter.add(if payload_known { used } else { 0 });
             let (fps_m, bps) = meter.rates();
             let mut st = shared.stats.lock().unwrap();
             st.fps = fps_m;
