@@ -1,0 +1,111 @@
+# multicam – USB-Kamera-Test mit USB-Diagnose
+
+Zeigt die Bilder aller angeschlossenen USB-Kameras gleichzeitig (MJPEG) und blendet darunter ein:
+
+* **USB-Bandbreite**: je Kamera die reservierte Isochron-Bandbreite (Alt-Setting) und die tatsächlich
+  gemessene Bilddatenrate, je Bus die Summe gegen das 80-%-Isochron-Budget.
+* **Strom**: Hub-Typ (selbst-/busversorgt), deklarierter Maximalstrom (bMaxPower) je Gerät und Summe
+  je Hub, unter Linux zusätzlich Port-Zustand und Überstrom-Zähler.
+* **Verbindungs-Diagnose**: Trennungen und Neu-Erkennungen von Hub und Kameras, Speed-Fallback
+  (nur 12 statt 480 Mbit/s), Kernel-/System-Log-Auswertung (Enumerationsfehler, Resets, EMI,
+  Fehlercodes -71/-110/-19 …), Stream-Gesundheit (defekte MJPEG-Frames, Bildlücken, Neustarts) und
+  eine Bewertung, ob der Fehler **vor** dem Hub (Verlängerung, PC-Port, Netzteil) oder **hinter**
+  dem Hub (Kamerakabel, Port) liegt.
+
+Ein einzelnes Binary (ca. 11 MB), Rust, keine Installation. Linux, Windows, macOS.
+
+## Download
+
+Jeder Push baut über GitHub Actions (`.github/workflows/build.yml`) Binaries für
+Linux x86_64, Windows x86_64, macOS arm64 und macOS x86_64 (Reiter *Actions* -> Lauf -> *Artifacts*).
+Ein Tag `v1.2.3` erzeugt zusätzlich ein GitHub-Release mit allen vier Dateien.
+
+* **Linux**: `chmod +x multicam-linux-x86_64`. Kamera-Zugriff braucht die Gruppe `video`,
+  Kernel-Log die Gruppe `adm` (oder `sudo`).
+* **Windows**: `multicam-windows-x86_64.exe` aus einer Eingabeaufforderung starten (Konsolenausgabe).
+* **macOS**: Binary ist nicht signiert: einmal `xattr -d com.apple.quarantine multicam-macos-*`,
+  dann aus dem Terminal starten; macOS fragt nach der Kamera-Berechtigung.
+
+## Bedienung
+
+```text
+multicam                              # alle USB-Kameras außer der Ausschlussliste (30c9:0050 = interne Laptop-Kamera)
+multicam --list                       # nur Geräte und Kameras auflisten
+multicam --width 1280 --height 720
+multicam --devices /dev/video4 /dev/video6      # Linux
+multicam --devices 0 1 2                        # Windows/macOS: Kamera-Index
+multicam --include-all                # Ausschlussliste ignorieren, auch Nicht-USB-Kameras
+multicam --log verlauf.log --report bericht.txt # Ereignisse protokollieren, Bericht beim Beenden
+multicam --headless --log verlauf.log           # ohne Fenster, z. B. beim Kunden über Nacht
+multicam --duration 30                # nach 30 s automatisch beenden
+```
+
+Beenden mit `q`, `Esc` oder Fenster schließen (Headless: Strg+C). `--report` schreibt einen
+Textbericht mit Umgebung (Betriebssystem, USB-Controller, Firmware, Seriennummern, Alt-Settings),
+allen Zählern, Ereignissen und der Checkliste, den man direkt vom Kunden schicken lassen kann.
+
+## Was die Plattformen liefern
+
+| Merkmal | Linux | Windows | macOS |
+|---|---|---|---|
+| Kamerabilder, MJPEG, gemessene Datenrate | ja (V4L2) | ja (Media Foundation) | ja (AVFoundation) |
+| USB-Topologie, Geschwindigkeit, bMaxPower, Alt-Settings (libusb) | ja | ja | ja |
+| Aktiv reservierte Isochron-Bandbreite | ja (sysfs) | nur Maximum laut Deskriptor | nur Maximum laut Deskriptor |
+| Trennungen/Neu-Erkennungen (USB-Poller) | ja, 1 s | ja, 2 s | ja, 1 s |
+| Port-Zustand, Überstrom-Zähler, Autosuspend | ja | nein | nein |
+| System-Log | journalctl seit Boot + live | Kernel-PnP-Ereignisprotokoll (10 s) | `log show/stream` (Kernel, USB) |
+| Zuordnung Kamera -> USB-Gerät | exakt (sysfs) | über VID/PID und Seriennummer | über Location-ID |
+
+Windows- und macOS-Pfade sind implementiert, aber nur Linux wurde auf echter Hardware getestet.
+
+## Selbst bauen
+
+```bash
+cargo build --release            # Rust stable; Linux: siehe apt-Pakete im Workflow
+./target/release/multicam --list
+```
+
+## Warum erkennt ein Kunde die Kameras mit 3 m Verlängerung nur abwechselnd?
+
+Typische Ursachen, die das Programm sichtbar macht:
+
+1. **Spannungsabfall**: Hub ohne Netzteil oder dünne Verlängerung. 3 Kameras × 500 mA über 3 m
+   dünnes Kabel lässt die 5 V einbrechen, Kameras resetten. Symptom: alle Kameras fallen zugleich aus,
+   der Hub selbst wird neu erkannt, Fehler -110/-71. Bewertung im Programm: „Fehler VOR dem Hub“.
+2. **Signalqualität**: 3 m Verlängerung + Hub-Kabel + interne Verkabelung von Front-Ports liegt
+   nahe der 5-m-Grenze; billige Kabel ohne Schirm schaffen keinen sauberen High-Speed-Handshake.
+   Symptom: Enumerationsfehler, `device descriptor read/64, error -71`, Speed-Fallback auf 12 Mbit/s,
+   defekte MJPEG-Frames.
+3. **Energieverwaltung**: Autosuspend von Hub/Kameras, von dem sich billige Hubs nicht sauber erholen.
+   Symptom: Ausfälle nach Leerlaufphasen; Abhilfe `power/control = on` bzw. Energieverwaltung im
+   Geräte-Manager.
+4. **EMI**: Kabel neben Motoren, Frequenzumrichtern, Schaltnetzteilen. Symptom: sporadische
+   Trennungen, Kernel-Meldung `disabled by hub (EMI?)`.
+5. **Anderer USB-Controller/BIOS**: Was an einem PC noch gerade geht, kippt an einem anderen
+   Controller mit anderem Timing. Der Bericht listet Controller, Kernel/OS und Firmware zum Vergleich.
+6. **Namenswechsel statt Ausfall**: Kameras ohne Seriennummer bekommen nach jeder Neu-Erkennung eine
+   andere Nummer. Software, die auf `/dev/video4` oder Index 0 festnagelt, „sieht“ die Kamera nicht mehr.
+
+Vorgehen beim Kunden: `multicam --headless --log verlauf.log --report bericht.txt` ein paar Stunden
+laufen lassen, Bericht vergleichen mit demselben Aufbau am eigenen PC.
+
+## Befund an diesem Aufbau (19.12.2026)
+
+3 identische USB-2.0-Kameras an einem Hub auf einem Bus: jede Kamera reserviert beim Stream-Start das
+Isochron-Alt-Setting mit 3x1020 Byte je 125 µs = 195,8 Mbit/s, unabhängig vom Format. Zwei passen
+ins Budget (80 % von 480 Mbit/s), die dritte scheitert mit `ENOSPC` („Not enough bandwidth for
+altsetting 3“). Die Bilddaten selbst sind nur ~3 Mbit/s je Kamera; entscheidend ist, was die
+Kamera-Firmware als `dwMaxPayloadTransferSize` meldet. Abhilfe: eine Kamera an den zweiten
+USB-Controller des Rechners, oder Kameras, die bei MJPEG eine kleinere Reservierung anmelden.
+
+## Verzeichnis
+
+| Pfad | Inhalt |
+|---|---|
+| `src/main.rs` | Kommandozeile, Start, Headless-Modus, Abschlussbericht |
+| `src/camera.rs` | Kamera-Erkennung, Zuordnung zu USB-Geräten, Aufnahme-Thread mit Statistik |
+| `src/usb.rs` | USB-Topologie (libusb), Alt-Settings, Linux-sysfs, Stabilitäts-Poller, Bewertung |
+| `src/syslog.rs` | Kernel-/System-Log je Plattform |
+| `src/diag.rs` | Protokoll, Textpanels, Umgebungsbericht, Diagnosebericht, Checkliste |
+| `src/gui.rs` | Fenster (eframe/egui) |
+| `prototype_python/` | Erster Prototyp (Python/OpenCV/Tk, nur Linux), mit eigener README |

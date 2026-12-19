@@ -1,0 +1,4 @@
+/target/
+*.log
+report*.txt
+__pycache__/
