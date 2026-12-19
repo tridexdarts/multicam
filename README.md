@@ -119,6 +119,24 @@ Vorgehen beim Kunden: Programm starten (bei Bedarf `--headless` für Stunden lau
 entstandene `multicam_*.log` aus dem Programmordner schicken lassen und mit demselben Aufbau am eigenen
 PC vergleichen.
 
+## Kabelprüfung mit dem Multimeter (Wareneingang)
+
+Befund vom 19.12.2026: Zwei 3-m-Verlängerungen einer Charge hatten 1,1 Ω je Ader (entspricht
+30 AWG, Sollwert < 0,4 Ω) und **keinen Schirmdurchgang** zwischen den Steckerhülsen. Ungeschirmte
+Kabel sind nach USB-2.0-Spezifikation nur für Low-Speed (Maus, Tastatur) zulässig. Ob so ein Kabel
+mit High-Speed-Geräten läuft, hängt vom Host-Controller, von Störungen am Standort und von der
+Exemplarstreuung ab: ein Kabel der Charge lief, das baugleiche zweite nicht, am Linux-Laptop liefen
+beide. Genau dieses Verhalten erzeugt beim Kunden das wechselnde Erkennen der Kameras.
+
+| Messung am losen Kabel | Sollwert | Bedeutung bei Abweichung |
+|---|---|---|
+| Steckerhülse zu Buchsenhülse | < 1 Ω | kein Schirm -> High-Speed unzuverlässig, EMI-anfällig |
+| Jede Ader Pin zu Pin (3 m) | < 0,4 Ω | zu dünn -> Spannung am Hub bricht unter Last ein |
+| Pin 1 (VBUS) gegen Pin 4 (GND) | > 1 MΩ | Leck/Kurzschluss -> Port schaltet ab |
+
+Im gesteckten Zustand nie den Widerstand messen, sondern die Spannung an der Kabelbuchse
+(Pin 1 gegen Pin 4, DC): 4,75 bis 5,25 V, unter Last mit laufenden Kameras nicht unter 4,5 V.
+
 ## Befund an diesem Aufbau (19.12.2026)
 
 3 identische USB-2.0-Kameras an einem Hub auf einem Bus: jede Kamera reserviert beim Stream-Start das
