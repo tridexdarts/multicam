@@ -66,6 +66,13 @@ geführt. Echte Enumerationsfehler erkennt man an Pseudo-Geräten wie `VID_0000&
 `DEVICE_DESCRIPTOR_FAILURE` oder „Unbekanntes USB-Gerät“; diese zählen als *enum_fehler*.
 Schnittstellen zusammengesetzter Geräte (`MI_00`) werden nicht doppelt gezählt.
 
+Hinweis zu Windows-Kamerafehlern: „Hardware MFT failed to start streaming due to lack of hardware
+resources“ (MF_E_HW_MFT_FAILED_START_STREAMING) ist die Windows-Meldung für einen verweigerten
+Stream-Start. Ursachen: eine andere App benutzt die Kamera (das Programm nennt sie, aus der Windows-
+Kameranutzungsliste), die USB-Bandbreite reicht nicht (Windows-Pendant zu ENOSPC) oder die Kamera
+reagiert nach Standby/Störung nicht mehr (aus- und einstecken). Nach Fehlzyklen wartet das Programm
+1 bis 10 s vor dem nächsten Versuch und meldet nur den 1., 2., 3., 5. und jeden 10. Abbruch.
+
 ## Was die Plattformen liefern
 
 | Merkmal | Linux | Windows | macOS |

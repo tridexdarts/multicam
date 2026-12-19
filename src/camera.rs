@@ -253,6 +253,10 @@ impl RateMeter {
 fn classify_error(e: &str) -> i32 {
     let l = e.to_lowercase();
     for (code, needles) in [
+        // Windows Media Foundation: MF_E_HW_MFT_FAILED_START_STREAMING (0xC00D3704) – Stream-Start verweigert
+        (1001, &["hardware mft", "0xc00d3704", "lack of hardware resources"][..]),
+        // MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED / PREEMPTED – Gerät weg oder von anderer App übernommen
+        (1002, &["0xc00d3ea2", "device invalidated", "0xc00d3ea3", "preempted"][..]),
         (28, &["os error 28", "no space left"][..]),
         (16, &["os error 16", "busy"][..]),
         (19, &["os error 19", "no such device"][..]),
@@ -264,6 +268,31 @@ fn classify_error(e: &str) -> i32 {
         }
     }
     0
+}
+
+/// Windows: Programme, die gerade eine Kamera benutzen (Registry CapabilityAccessManager/ConsentStore/webcam:
+/// LastUsedTimeStop == 0 heißt "läuft noch"). Nennt Apps, nicht die konkrete Kamera; eigener Prozess ausgefiltert.
+#[cfg(target_os = "windows")]
+fn who_holds_windows() -> Vec<String> {
+    let script = r#"$ErrorActionPreference='SilentlyContinue'
+$base='HKCU:\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\webcam'
+foreach ($p in @($base, "$base\NonPackaged")) { Get-ChildItem $p | ForEach-Object { $v = Get-ItemProperty $_.PSPath; if ($v.LastUsedTimeStart -and $v.LastUsedTimeStop -eq 0) { $_.PSChildName } } }"#;
+    crate::syslog::powershell(script, Duration::from_secs(20)).map(|o| o.lines().map(|l| l.trim().replace('#', "\\")).filter(|l| !l.is_empty() && !l.to_lowercase().contains("multicam")).collect()).unwrap_or_default()
+}
+
+/// Erklärung für einen verweigerten Stream-Start unter Windows.
+#[cfg(target_os = "windows")]
+fn stream_start_hint() -> String {
+    let apps = who_holds_windows();
+    if apps.is_empty() {
+        "Stream-Start verweigert (MF_E_HW_MFT_FAILED_START_STREAMING): keine andere App nutzt eine Kamera -> USB-Bandbreite erschöpft oder Kamera reagiert nicht (aus-/einstecken)".to_string()
+    } else {
+        format!("Stream-Start verweigert (MF_E_HW_MFT_FAILED_START_STREAMING): Kamera wird genutzt von {}", apps.join(", "))
+    }
+}
+#[cfg(not(target_os = "windows"))]
+fn stream_start_hint() -> String {
+    "Stream-Start verweigert: Kamera belegt, Bandbreite erschöpft oder Gerät reagiert nicht".to_string()
 }
 
 #[cfg(target_os = "linux")]
@@ -336,7 +365,18 @@ fn set_status(shared: &CamShared, sink: &Sink, s: &str) {
 fn run_capture(shared: Arc<CamShared>, req: (u32, u32, u32), open_lock: Arc<Mutex<()>>, mon: Option<Arc<UsbMonitor>>, sink: Sink) {
     let (w, h, fps) = req;
     let mut seq = 0u64;
+    let mut fail_streak = 0u32; // Öffnen/Stream-Zyklen in Folge ohne ein einziges Bild
+    let mut hint_cache = String::new();
     while !shared.stop.load(Ordering::Relaxed) {
+        if fail_streak > 0 {
+            // Backoff: 1 s, 2 s, ... max 10 s – statt im Sekundentakt zu hämmern und das Protokoll zu fluten
+            let wait = Duration::from_secs(fail_streak.min(10) as u64);
+            let t0 = Instant::now();
+            while t0.elapsed() < wait {
+                if shared.stop.load(Ordering::Relaxed) { return; }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
         // ---- öffnen (nacheinander, damit die Bandbreitenvergabe deterministisch ist)
         let open_result = {
             let _g = open_lock.lock().unwrap();
@@ -370,10 +410,7 @@ fn run_capture(shared: Arc<CamShared>, req: (u32, u32, u32), open_lock: Arc<Mute
                     st.last_errno = code;
                 }
                 set_status(&shared, &sink, &status);
-                for _ in 0..30 {
-                    if shared.stop.load(Ordering::Relaxed) { return; }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
+                fail_streak += 1;
                 continue;
             }
         };
@@ -394,11 +431,18 @@ fn run_capture(shared: Arc<CamShared>, req: (u32, u32, u32), open_lock: Arc<Mute
             if st.formats.is_empty() { st.formats = formats; }
         }
         let ok_status = if cf.format() == FrameFormat::MJPEG { "läuft" } else { "läuft – KEIN MJPEG!" };
-        set_status(&shared, &sink, &format!("{} ({}x{} {})", ok_status, cf.width(), cf.height(), cf.format()));
+        let ok_label = format!("{} ({}x{} {})", ok_status, cf.width(), cf.height(), cf.format());
+        if fail_streak == 0 {
+            set_status(&shared, &sink, &ok_label);
+        } else {
+            // nach Fehlzyklen erst "läuft" melden, wenn wirklich ein Bild kommt
+            shared.stats.lock().unwrap().status = format!("Stream offen – warte auf Bilder ({}. Versuch)", fail_streak + 1);
+        }
         let mut meter = RateMeter::new();
         let mut failures = 0u32;
         let mut last_frame: Option<Instant> = None;
         let mut bad_notified = 0u64;
+        let mut got_frame = false;
         // ---- Bilder lesen
         loop {
             if shared.stop.load(Ordering::Relaxed) {
@@ -415,9 +459,24 @@ fn run_capture(shared: Arc<CamShared>, req: (u32, u32, u32), open_lock: Arc<Mute
                     st.read_fail += 1;
                     if failures > 30 || gone {
                         st.reopen += 1;
+                        let code = classify_error(&msg);
+                        st.last_errno = code;
                         drop(st);
-                        set_status(&shared, &sink, if gone { "getrennt (USB-Gerät weg)" } else { "keine Bilder – öffne neu" });
-                        sink(&format!("KAMERA {}: Stream abgebrochen: {}", shared.label(), if gone { "USB-Gerät verschwunden".to_string() } else { format!("30 Lesefehler in Folge ({})", msg.chars().take(80).collect::<String>()) }));
+                        fail_streak = if got_frame { 1 } else { fail_streak + 1 };
+                        let status = if gone {
+                            "getrennt (USB-Gerät weg)".to_string()
+                        } else if code == 1001 || code == 1002 {
+                            if hint_cache.is_empty() || fail_streak % 10 == 0 { hint_cache = stream_start_hint(); }
+                            hint_cache.clone()
+                        } else {
+                            "keine Bilder – öffne neu".to_string()
+                        };
+                        set_status(&shared, &sink, &status);
+                        // Meldung drosseln: 1., 2., 3., 5., 10. und dann jeder 10. Fehlzyklus
+                        if fail_streak <= 3 || fail_streak == 5 || fail_streak % 10 == 0 {
+                            sink(&format!("KAMERA {}: Stream abgebrochen ({}. Mal in Folge): {}", shared.label(), fail_streak,
+                                          if gone { "USB-Gerät verschwunden".to_string() } else { format!("30 Lesefehler in Folge ({})", msg.chars().take(120).collect::<String>()) }));
+                        }
                         let _ = cam.stop_stream();
                         break;
                     }
@@ -427,6 +486,10 @@ fn run_capture(shared: Arc<CamShared>, req: (u32, u32, u32), open_lock: Arc<Mute
                 }
             };
             failures = 0;
+            if !got_frame {
+                got_frame = true;
+                if fail_streak > 0 { fail_streak = 0; set_status(&shared, &sink, &ok_label); }
+            }
             let now = Instant::now();
             if let Some(lf) = last_frame {
                 let gap = now.duration_since(lf).as_secs_f64();
