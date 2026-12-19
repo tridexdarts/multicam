@@ -134,6 +134,12 @@ beide. Genau dieses Verhalten erzeugt beim Kunden das wechselnde Erkennen der Ka
 | Jede Ader Pin zu Pin (3 m) | < 0,4 Ω | zu dünn -> Spannung am Hub bricht unter Last ein |
 | Pin 1 (VBUS) gegen Pin 4 (GND) | > 1 MΩ | Leck/Kurzschluss -> Port schaltet ab |
 
+Zusätzlich mechanisch prüfen: Der Stecker muss bis zum Anschlag in die PC-Buchse gehen. Bei dem
+defekten Exemplar lief das Kabel wieder, sobald die dicken, elektrisch nicht angebundenen
+Metallhülsen der Stecker entfernt waren: Die Hülse hatte an der Gehäuseblende angestoßen, der Stecker
+saß 1 bis 2 mm zu kurz, nur die längeren Stromkontakte hatten Kontakt. Am Laptop mit bündigen
+Buchsen fiel das nicht auf.
+
 Im gesteckten Zustand nie den Widerstand messen, sondern die Spannung an der Kabelbuchse
 (Pin 1 gegen Pin 4, DC): 4,75 bis 5,25 V, unter Last mit laufenden Kameras nicht unter 4,5 V.
 
