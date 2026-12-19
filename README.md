@@ -45,6 +45,13 @@ multicam --duration 30                # nach 30 s automatisch beenden
 
 Beenden mit `q`, `Esc` oder Fenster schließen (Headless: Strg+C).
 
+**Hot-Plug:** Das Programm kann vor dem Anstecken gestartet werden. Hubs und Kameras, die später
+kommen, werden als `USB ERSCHIENEN` protokolliert, Kameras bekommen automatisch eine Kachel und
+werden mit überwacht (`KAMERA NEU`). Verschwindet ein Gerät, steht `USB VERSCHWUNDEN` bzw.
+`TRENNUNG` mit Sekundenstempel im Protokoll. Die Zeile „USB jetzt vorhanden“ in der Diagnose zeigt
+jederzeit alle externen Hubs und Videogeräte, die der Rechner gerade sieht – also auch einen Hub
+ohne Kameras.
+
 **Protokoll:** Bei jedem Start entsteht automatisch `multicam_<Datum>_<Uhrzeit>.log` im Ordner der
 ausführbaren Datei (falls dort nicht schreibbar: Arbeitsverzeichnis, Benutzerordner, Temp). Diese eine
 Datei enthält alles, was man vom Kunden braucht: Gerätelisten, Umgebung (Betriebssystem, USB-Controller,

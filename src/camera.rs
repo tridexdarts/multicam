@@ -181,7 +181,7 @@ fn match_usb(info: &nokhwa::utils::CameraInfo, devs: &[UsbDev], used: &mut HashS
     }
 }
 
-pub fn list_cameras(devs: &[UsbDev], exclude: &HashSet<String>, include_all: bool, explicit: &[String]) -> anyhow::Result<Vec<CamSpec>> {
+pub fn list_cameras(devs: &[UsbDev], exclude: &HashSet<String>, include_all: bool, explicit: &[String], quiet: bool) -> anyhow::Result<Vec<CamSpec>> {
     let infos = nokhwa::query(ApiBackend::Auto).map_err(|e| anyhow::anyhow!("Kameraabfrage fehlgeschlagen: {e}"))?;
     #[cfg(target_os = "linux")]
     let capture = capture_nodes();
@@ -204,11 +204,11 @@ pub fn list_cameras(devs: &[UsbDev], exclude: &HashSet<String>, include_all: boo
         let vidpid = usb_key.as_ref().and_then(|k| devs.iter().find(|d| &d.key == k)).map(|d| d.vidpid()).unwrap_or_default();
         if explicit.is_empty() && !include_all {
             if usb_key.is_none() {
-                println!("  übersprungen: {} ({}) – {}", id, info.human_name(), note);
+                if !quiet { println!("  übersprungen: {} ({}) – {}", id, info.human_name(), note); }
                 continue;
             }
             if exclude.contains(&vidpid) {
-                println!("  ausgeblendet: {} ({}) [{}] – Ausschlussliste", id, info.human_name(), vidpid);
+                if !quiet { println!("  ausgeblendet: {} ({}) [{}] – Ausschlussliste", id, info.human_name(), vidpid); }
                 continue;
             }
         }

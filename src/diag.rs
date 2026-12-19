@@ -115,7 +115,7 @@ pub const CHECKLIST: &[&str] = &[
 ];
 
 pub struct Ctx {
-    pub cams: Vec<Arc<CamShared>>,
+    pub cams: Mutex<Vec<Arc<CamShared>>>,
     pub mon: Arc<UsbMonitor>,
     pub syslog: Arc<SysLog>,
     pub log: Arc<EventLog>,
@@ -123,6 +123,14 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    /// Momentaufnahme der Kameras (Liste wächst bei Hot-Plug).
+    pub fn cams(&self) -> Vec<Arc<CamShared>> {
+        self.cams.lock().unwrap().clone()
+    }
+    pub fn add_cam(&self, c: Arc<CamShared>) {
+        self.cams.lock().unwrap().push(c);
+    }
+
     fn dev<'a>(devs: &'a [UsbDev], key: &str) -> Option<&'a UsbDev> {
         devs.iter().find(|d| d.key == key)
     }
@@ -147,13 +155,13 @@ impl Ctx {
 
     pub fn bus_lines(&self, devs: &[UsbDev]) -> Vec<String> {
         let mut out = Vec::new();
-        let mut buses: Vec<u8> = self.cams.iter().filter_map(|c| c.spec.usb_key.as_ref()).filter_map(|k| Self::dev(devs, k)).map(|d| d.bus).collect();
+        let mut buses: Vec<u8> = self.cams().iter().filter_map(|c| c.spec.usb_key.as_ref()).filter_map(|k| Self::dev(devs, k)).map(|d| d.bus).collect();
         buses.sort();
         buses.dedup();
         for bus in buses {
             let on_bus: Vec<&UsbDev> = devs.iter().filter(|d| d.bus == bus && !d.is_root()).collect();
             let speed = on_bus.iter().filter(|d| d.is_video).map(|d| d.speed_mbit).max().unwrap_or(480).max(12);
-            let payload: f64 = self.cams.iter().filter(|c| c.spec.usb_key.as_ref().and_then(|k| Self::dev(devs, k)).map(|d| d.bus == bus).unwrap_or(false)).map(|c| c.stats().bytes_per_s).sum();
+            let payload: f64 = self.cams().iter().filter(|c| c.spec.usb_key.as_ref().and_then(|k| Self::dev(devs, k)).map(|d| d.bus == bus).unwrap_or(false)).map(|c| c.stats().bytes_per_s).sum();
             let budget = speed as f64 * 0.8 * 1e6;
             let reserved: Vec<(String, f64)> = on_bus.iter().filter_map(|d| d.reserved_bits().filter(|b| *b > 0.0).map(|b| (d.key.clone(), b))).collect();
             let has_linux = on_bus.iter().any(|d| d.reserved_bits().is_some());
@@ -171,7 +179,7 @@ impl Ctx {
             }
             out.push(format!("  tatsächliche Bild-Nutzdaten (MJPEG): {} = {:4.1} % des Busses", mbit(payload), payload * 8.0 / (speed as f64 * 1e6) * 100.0));
         }
-        let starved: Vec<String> = self.cams.iter().filter(|c| c.stats().last_errno == 28).map(|c| c.spec.id.clone()).collect();
+        let starved: Vec<String> = self.cams().iter().filter(|c| c.stats().last_errno == 28).map(|c| c.spec.id.clone()).collect();
         if !starved.is_empty() {
             out.push(format!("ACHTUNG: {} bekommt keine USB-Bandbreite (ENOSPC). Die Kamera verlangt beim Stream-Start ein Isochron-Alt-Setting, das nicht mehr ins Budget des USB-2.0-Busses passt – auch bei MJPEG, denn die Kamera-Firmware meldet dwMaxPayloadTransferSize unabhängig vom Format.", starved.join(", ")));
             out.push("Abhilfe: (1) eine Kamera an einen Port eines anderen USB-Controllers stecken; (2) Kameras, die bei MJPEG eine kleinere Reservierung melden, oder USB-3.0-Kameras; (3) Linux: uvcvideo-Quirk 0x80 hilft nur bei YUYV.".to_string());
@@ -184,7 +192,7 @@ impl Ctx {
 
     pub fn power_lines(&self, devs: &[UsbDev]) -> Vec<String> {
         let mut out = Vec::new();
-        for hub in &self.mon.hubs {
+        for hub in &self.mon.hubs() {
             match Self::dev(devs, hub) {
                 None => out.push(format!("Hub {}: NICHT VORHANDEN (getrennt?)", hub)),
                 Some(h) => {
@@ -195,7 +203,7 @@ impl Ctx {
                     children.sort_by_key(|d| *d.ports.last().unwrap_or(&0));
                     for c in children {
                         total += c.max_power_ma as u32;
-                        let cam = self.cams.iter().find(|x| x.spec.usb_key.as_deref() == Some(&c.key)).map(|x| format!(" -> {}", x.spec.id)).unwrap_or_default();
+                        let cam = self.cams().iter().find(|x| x.spec.usb_key.as_deref() == Some(&c.key)).map(|x| format!(" -> {}", x.spec.id)).unwrap_or_default();
                         #[cfg(target_os = "linux")]
                         let extra = {
                             let (state, oc, _) = usb::linux::port_state(hub, *c.ports.last().unwrap_or(&0));
@@ -209,7 +217,7 @@ impl Ctx {
                 }
             }
         }
-        if self.mon.hubs.is_empty() {
+        if self.mon.hubs().is_empty() {
             out.push("Kameras hängen direkt am Root-Hub (kein externer Hub).".into());
         }
         out.push("Strom = vom Gerät deklarierter Maximalwert (bMaxPower). Kein Betriebssystem misst den real fließenden Strom eines USB-Hubs – dafür ein USB-Strommessgerät zwischen Host und Hub stecken.".into());
@@ -218,14 +226,14 @@ impl Ctx {
 
     pub fn chain_line(&self, devs: &[UsbDev]) -> String {
         let mut parts = Vec::new();
-        for h in &self.mon.hubs {
+        for h in &self.mon.hubs() {
             let st = self.mon.state(h);
             match Self::dev(devs, h) {
                 Some(d) if st.present => parts.push(format!("Hub {} \"{}\" {} Mbit/s, {}, {}", h, d.product, d.speed_mbit, if d.self_powered { "selbstversorgt" } else { "BUSVERSORGT" }, st.ident)),
                 _ => parts.push(format!("Hub {} FEHLT", h)),
             }
         }
-        let cams: Vec<String> = self.mon.cams.iter().map(|k| {
+        let cams: Vec<String> = self.mon.cams().iter().map(|k| {
             let st = self.mon.state(k);
             if st.present { format!("{} ({} Mbit/s, {})", k, st.speed, st.ident) } else { format!("{} (FEHLT, {})", k, st.port_state) }
         }).collect();
@@ -239,13 +247,14 @@ impl Ctx {
             format!("DIAGNOSE Verbindungsstabilität – läuft seit {} | System-Log: {} | Protokoll: {}", fmt_dur(self.started.elapsed()), k.source(),
                     self.log.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "aus (--no-log)".into())),
             self.chain_line(devs),
+            Self::present_line(devs),
             format!("Seit Start (USB-Poller{}): Hub getrennt {}x, Kameras getrennt {}x, Speed-Fallback {}, Überstrom {}, sonstige Hubs/Kameras erschienen {}x / verschwunden {}x   | System-Log live: Trennungen {}, Enum-Fehler {}, Resets {}, EMI {}, Fehlercodes: {}",
                     if m.poll_errors() > 0 { format!(", {} Abfragefehler", m.poll_errors()) } else { String::new() },
-                    m.count("disconnect", &m.hubs), m.count("disconnect", &m.cams), m.total("speed"), m.total("overcurrent"), m.total("appear"), m.total("vanish"),
+                    m.count("disconnect", &m.hubs()), m.count("disconnect", &m.cams()), m.total("speed"), m.total("overcurrent"), m.total("appear"), m.total("vanish"),
                     k.count("trennung", true), k.count("enum_fehler", true), k.count("reset", true), k.count("emi", true), k.errno_summary(true)),
             if cfg!(target_os = "linux") {
                 format!("Seit Boot (System-Log): Hub getrennt {}x, Kameras getrennt {}x, Enum-Fehler {}, Resets {}, Speed-Fallback {}, EMI {}, Überstrom {}, Fehlercodes: {}",
-                        k.dev_count("trennung", &m.hubs, false), k.dev_count("trennung", &m.cams, false), k.count("enum_fehler", false), k.count("reset", false),
+                        k.dev_count("trennung", &m.hubs(), false), k.dev_count("trennung", &m.cams(), false), k.count("enum_fehler", false), k.count("reset", false),
                         k.count("speed_fallback", false), k.count("emi", false), k.count("ueberstrom", false), k.errno_summary(false))
             } else {
                 format!("Seit Boot (System-Log): USB-Geräte entfernt {}x, neu gestartet {}x, Enum-Fehler {}, Resets {}, Überstrom {}, Treiber-Einrichtungsschritte {} (kein Fehler)",
@@ -253,14 +262,14 @@ impl Ctx {
                         k.count("ueberstrom", false), k.count("install", false))
             },
         ];
-        let streams: Vec<String> = self.cams.iter().map(|c| {
+        let streams: Vec<String> = self.cams().iter().map(|c| {
             let s = c.stats();
             let tot = s.frames_ok + s.frames_bad;
             format!("{}: Frames {}, defekt {} ({:.1} %), Lesefehler {}, Neustarts {}, Lücken>0,5s {}, max. Lücke {:.2} s",
                     c.spec.id, s.frames_ok, s.frames_bad, if tot > 0 { s.frames_bad as f64 / tot as f64 * 100.0 } else { 0.0 }, s.read_fail, s.reopen, s.gaps_500, s.max_gap)
         }).collect();
         out.push(format!("Streams: {}", streams.join("  |  ")));
-        let auto: Vec<String> = m.hubs.iter().chain(m.cams.iter()).filter(|k| { let s = m.state(k); s.present && s.power_control == "auto" }).cloned().collect();
+        let auto: Vec<String> = m.hubs().iter().chain(m.cams().iter()).filter(|k| { let s = m.state(k); s.present && s.power_control == "auto" }).cloned().collect();
         if !auto.is_empty() {
             out.push(format!("Autosuspend aktiv ('auto') bei {} -> bei Aussetzern testweise abschalten: for d in {}; do echo on | sudo tee /sys/bus/usb/devices/$d/power/control; done",
                              auto.join(", "), auto.join(" ")));
@@ -277,17 +286,28 @@ impl Ctx {
         out
     }
 
+    /// Alle derzeit vorhandenen externen Hubs und Videogeräte – zeigt sofort, ob z. B. der Hub allein erkannt wird.
+    pub fn present_line(devs: &[UsbDev]) -> String {
+        let hubs: Vec<String> = devs.iter().filter(|d| d.is_hub && !d.is_root())
+            .map(|d| format!("{} {} [{}] Nr. {}", d.key, if d.product.is_empty() { "Hub" } else { &d.product }, d.vidpid(), d.address)).collect();
+        let vids: Vec<String> = devs.iter().filter(|d| d.is_video)
+            .map(|d| format!("{} {} [{}] Nr. {}", d.key, if d.product.is_empty() { "Video" } else { &d.product }, d.vidpid(), d.address)).collect();
+        format!("USB jetzt vorhanden: Hubs: {} | Videogeräte: {}",
+                if hubs.is_empty() { "keine".to_string() } else { hubs.join("; ") },
+                if vids.is_empty() { "keine".to_string() } else { vids.join("; ") })
+    }
+
     pub fn has_problems(&self) -> bool {
-        self.mon.any_problem() || self.syslog.any_live_problem() || self.cams.iter().any(|c| { let s = c.stats(); s.frames_bad > 0 || s.reopen > 0 })
+        self.mon.any_problem() || self.syslog.any_live_problem() || self.cams().iter().any(|c| { let s = c.stats(); s.frames_bad > 0 || s.reopen > 0 })
     }
 
     pub fn status_line(&self) -> String {
-        self.cams.iter().map(|c| { let s = c.stats(); format!("{} {} {:.1}fps {} bad={} re={}", c.spec.id, s.status, s.fps, mbit(s.bytes_per_s).trim(), s.frames_bad, s.reopen) }).collect::<Vec<_>>().join(" | ")
+        self.cams().iter().map(|c| { let s = c.stats(); format!("{} {} {:.1}fps {} bad={} re={}", c.spec.id, s.status, s.fps, mbit(s.bytes_per_s).trim(), s.frames_bad, s.reopen) }).collect::<Vec<_>>().join(" | ")
     }
 
     pub fn environment(&self, devs: &[UsbDev]) -> Vec<String> {
         let mut out = vec![format!("System: {} ({}), Programm multicam {}", os_description(), std::env::consts::ARCH, env!("CARGO_PKG_VERSION"))];
-        let mut buses: Vec<u8> = self.mon.hubs.iter().chain(self.mon.cams.iter()).filter_map(|k| Self::dev(devs, k)).map(|d| d.bus).collect();
+        let mut buses: Vec<u8> = self.mon.hubs().iter().chain(self.mon.cams().iter()).filter_map(|k| Self::dev(devs, k)).map(|d| d.bus).collect();
         buses.sort();
         buses.dedup();
         for b in buses {
@@ -296,7 +316,7 @@ impl Ctx {
             #[cfg(not(target_os = "linux"))]
             out.push(format!("USB-Bus {}", b));
         }
-        for k in self.mon.hubs.iter().chain(self.mon.cams.iter()) {
+        for k in self.mon.hubs().iter().chain(self.mon.cams().iter()) {
             match Self::dev(devs, k) {
                 Some(d) => {
                     #[cfg(target_os = "linux")]
@@ -320,7 +340,7 @@ impl Ctx {
         }
         #[cfg(target_os = "windows")]
         out.extend(usb::windows_pnp_lines());
-        for c in &self.cams {
+        for c in &self.cams() {
             let s = c.stats();
             out.push(format!("{} \"{}\" -> USB {} {} | Formate: {}", c.spec.id, c.spec.name, c.spec.usb_key.clone().unwrap_or_else(|| "?".into()), c.spec.note, if s.formats.is_empty() { "?" } else { &s.formats }));
         }

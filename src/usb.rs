@@ -326,8 +326,8 @@ struct MonInner {
 }
 
 pub struct UsbMonitor {
-    pub hubs: Vec<String>,
-    pub cams: Vec<String>,
+    hubs_w: Mutex<Vec<String>>,
+    cams_w: Mutex<Vec<String>>,
     pub started: Instant,
     inner: Mutex<MonInner>,
     sink: Sink,
@@ -403,8 +403,8 @@ impl UsbMonitor {
         let watched: Vec<String> = hubs.iter().chain(cams.iter()).cloned().collect();
         let states = Self::states_for(&devs, &watched, &meta);
         let mon = Arc::new(UsbMonitor {
-            hubs,
-            cams,
+            hubs_w: Mutex::new(hubs),
+            cams_w: Mutex::new(cams),
             started: Instant::now(),
             inner: Mutex::new(MonInner { devs, states, counts: HashMap::new(), events: VecDeque::new(), meta, poll_errors: 0 }),
             sink,
@@ -457,10 +457,39 @@ impl UsbMonitor {
         out
     }
 
+    /// Überwachte Hub-Positionen (zur Laufzeit erweiterbar, Hot-Plug).
+    pub fn hubs(&self) -> Vec<String> {
+        self.hubs_w.lock().unwrap().clone()
+    }
+    /// Überwachte Kamera-Positionen.
+    pub fn cams(&self) -> Vec<String> {
+        self.cams_w.lock().unwrap().clone()
+    }
+    /// Weitere Hubs/Kameras in die Überwachung aufnehmen (nach Hot-Plug).
+    pub fn add_watch(&self, hubs: &[String], cams: &[String]) {
+        {
+            let mut h = self.hubs_w.lock().unwrap();
+            for k in hubs { if !h.contains(k) { h.push(k.clone()); } }
+            h.sort();
+            let mut c = self.cams_w.lock().unwrap();
+            for k in cams { if !c.contains(k) { c.push(k.clone()); } }
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let devs = inner.devs.clone();
+        for d in &devs {
+            inner.meta.entry(d.key.clone()).or_insert((d.parent_key.clone(), *d.ports.last().unwrap_or(&0)));
+        }
+        let meta = inner.meta.clone();
+        let new_keys: Vec<String> = hubs.iter().chain(cams.iter()).cloned().collect();
+        for (k, st) in Self::states_for(&devs, &new_keys, &meta) {
+            inner.states.entry(k).or_insert(st);
+        }
+    }
+
     fn run(self: Arc<Self>, interval: Duration) {
-        let watched: Vec<String> = self.hubs.iter().chain(self.cams.iter()).cloned().collect();
         while !self.stop.load(Ordering::Relaxed) {
             std::thread::sleep(interval);
+            let watched: Vec<String> = self.hubs().into_iter().chain(self.cams()).collect();
             let devs = enumerate();
             if devs.is_empty() {
                 let mut inner = self.inner.lock().unwrap();
@@ -588,7 +617,8 @@ impl UsbMonitor {
     }
 
     pub fn simultaneous_losses(&self, window: Duration) -> u64 {
-        let cams: HashSet<&String> = self.cams.iter().collect();
+        let cam_keys = self.cams();
+        let cams: HashSet<&String> = cam_keys.iter().collect();
         let evs = self.events();
         let mut ts: Vec<(chrono::DateTime<chrono::Local>, String)> = evs.iter()
             .filter(|e| e.kind == "TRENNUNG" && cams.contains(&e.key)).map(|e| (e.at, e.key.clone())).collect();
@@ -613,12 +643,13 @@ impl UsbMonitor {
 
     pub fn verdict(&self) -> Vec<String> {
         let mut lines = Vec::new();
-        let hub_dc = self.count("disconnect", &self.hubs);
+        let (hubs, cams) = (self.hubs(), self.cams());
+        let hub_dc = self.count("disconnect", &hubs);
         let sim = self.simultaneous_losses(Duration::from_secs(2));
-        let singles: Vec<String> = self.cams.iter()
+        let singles: Vec<String> = cams.iter()
             .filter_map(|c| { let n = self.count("disconnect", std::slice::from_ref(c)); if n > 0 { Some(format!("{} {}x", c, n)) } else { None } })
             .collect();
-        let slow: Vec<String> = self.cams.iter().chain(self.hubs.iter())
+        let slow: Vec<String> = cams.iter().chain(hubs.iter())
             .filter(|k| { let s = self.state(k); s.present && s.speed > 0 && s.speed < 480 }).cloned().collect();
         let oc = self.total("overcurrent");
         if hub_dc > 0 {

@@ -40,7 +40,7 @@ struct Inner {
 
 pub struct SysLog {
     inner: Mutex<Inner>,
-    watched: Vec<String>, // USB-Positionen (Hubs + Kameras); Speed-Fallback wird nur für diese gezählt
+    watched: Mutex<Vec<String>>, // USB-Positionen (Hubs + Kameras); Speed-Fallback wird nur für diese gezählt
     sink: Sink,
     stop: AtomicBool,
     child: Mutex<Option<std::process::Child>>,
@@ -68,7 +68,7 @@ pub fn errno_hint(err: i32) -> &'static str {
 
 impl SysLog {
     pub fn start(sink: Sink, watched: Vec<String>) -> Arc<Self> {
-        let s = Arc::new(SysLog { inner: Mutex::new(Inner::default()), watched, sink, stop: AtomicBool::new(false), child: Mutex::new(None) });
+        let s = Arc::new(SysLog { inner: Mutex::new(Inner::default()), watched: Mutex::new(watched), sink, stop: AtomicBool::new(false), child: Mutex::new(None) });
         let s2 = s.clone();
         std::thread::Builder::new().name("system-log".into()).spawn(move || {
             s2.load_history();
@@ -76,6 +76,11 @@ impl SysLog {
             s2.live();
         }).ok();
         s
+    }
+
+    pub fn add_watched(&self, keys: &[String]) {
+        let mut w = self.watched.lock().unwrap();
+        for k in keys { if !w.contains(k) { w.push(k.clone()); } }
     }
 
     pub fn stop(&self) {
@@ -259,7 +264,8 @@ impl SysLog {
                     }
                     if *cat == "neu" && c.get(2).map(|m| m.as_str()) != Some("high") {
                         let d = c.get(1).map(|m| m.as_str()).unwrap_or("");
-                        if self.watched.is_empty() || self.watched.iter().any(|w| w == d) {
+                        let w = self.watched.lock().unwrap();
+                        if w.is_empty() || w.iter().any(|w| w == d) {
                             cats.push("speed_fallback".into());
                         }
                     }

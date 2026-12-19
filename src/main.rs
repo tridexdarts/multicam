@@ -108,7 +108,7 @@ fn run() -> anyhow::Result<()> {
                  if d.is_hub { ", Hub" } else { "" }, if d.is_video { ", Video" } else { "" }));
     }
     let exclude: HashSet<String> = if args.include_all { HashSet::new() } else { args.exclude.iter().map(|s| s.to_lowercase()).collect() };
-    let specs = camera::list_cameras(&devs, &exclude, args.include_all, &args.devices)?;
+    let specs = camera::list_cameras(&devs, &exclude, args.include_all, &args.devices, false)?;
     log.raw(&format!("Kameras ({}):", specs.len()));
     for s in &specs {
         log.raw(&format!("  {:14} {:35} USB {} [{}] {}", s.id, s.name.chars().take(35).collect::<String>(), s.usb_key.clone().unwrap_or_else(|| "?".into()), s.vidpid, s.note));
@@ -126,8 +126,8 @@ fn run() -> anyhow::Result<()> {
     log.write(&format!("START Überwachung: Hubs [{}] Kameras [{}]", hubs.join(", "), cam_keys.join(", ")));
     let interval = Duration::from_secs(1);
     let mon = usb::UsbMonitor::start(devs, hubs, cam_keys, sink.clone(), interval);
-    let syslog = syslog::SysLog::start(sink.clone(), mon.hubs.iter().chain(mon.cams.iter()).cloned().collect());
-    let ctx = Arc::new(diag::Ctx { cams: cams.clone(), mon: mon.clone(), syslog: syslog.clone(), log: log.clone(), started: Instant::now() });
+    let syslog = syslog::SysLog::start(sink.clone(), mon.hubs().into_iter().chain(mon.cams()).collect());
+    let ctx = Arc::new(diag::Ctx { cams: Mutex::new(cams.clone()), mon: mon.clone(), syslog: syslog.clone(), log: log.clone(), started: Instant::now() });
 
     log.raw("\nUmgebung:");
     for l in ctx.environment(&mon.devs()) {
@@ -136,7 +136,42 @@ fn run() -> anyhow::Result<()> {
     log.flush();
 
     let open_lock = Arc::new(Mutex::new(()));
-    let handles: Vec<_> = cams.iter().map(|c| camera::spawn_capture(c.clone(), (args.width, args.height, args.fps), open_lock.clone(), Some(mon.clone()), sink.clone())).collect();
+    let handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(
+        cams.iter().map(|c| camera::spawn_capture(c.clone(), (args.width, args.height, args.fps), open_lock.clone(), Some(mon.clone()), sink.clone())).collect()));
+
+    // Hot-Plug: regelmäßig nach neuen Kameras suchen (Kunde steckt Hub/Kameras erst später an oder
+    // Kameras kommen nach einem Abriss unter neuem Namen zurück) und sie live aufnehmen.
+    let hotplug_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let (ctx, mon, syslog, log, handles, open_lock, stop) = (ctx.clone(), mon.clone(), syslog.clone(), log.clone(), handles.clone(), open_lock.clone(), hotplug_stop.clone());
+        let (exclude, include_all, explicit, req) = (exclude.clone(), args.include_all, args.devices.clone(), (args.width, args.height, args.fps));
+        let sink = sink.clone();
+        std::thread::Builder::new().name("hotplug".into()).spawn(move || {
+            let every = if cfg!(target_os = "linux") { Duration::from_secs(2) } else { Duration::from_secs(3) };
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(every);
+                let devs = mon.devs();
+                let found = {
+                    let _g = open_lock.lock().unwrap(); // nicht parallel zu einem Kamera-Open abfragen
+                    camera::list_cameras(&devs, &exclude, include_all, &explicit, true)
+                };
+                let Ok(specs) = found else { continue };
+                let known: HashSet<String> = ctx.cams().iter().map(|c| c.spec.id.clone()).collect();
+                for spec in specs.into_iter().filter(|s| !known.contains(&s.id)) {
+                    let key = spec.usb_key.clone();
+                    let hubs: Vec<String> = key.as_ref().map(|k| usb::hub_chain(&devs, k)).unwrap_or_default();
+                    log.write(&format!("KAMERA NEU {} \"{}\" an USB {} [{}] – wird aufgenommen{}", spec.id, spec.name, key.clone().unwrap_or_else(|| "?".into()), spec.vidpid,
+                                       if hubs.is_empty() { String::new() } else { format!(", Hub(s) {}", hubs.join(", ")) }));
+                    let keys: Vec<String> = key.into_iter().collect();
+                    mon.add_watch(&hubs, &keys);
+                    syslog.add_watched(&hubs.iter().chain(keys.iter()).cloned().collect::<Vec<_>>());
+                    let shared = camera::CamShared::new(spec);
+                    ctx.add_cam(shared.clone());
+                    handles.lock().unwrap().push(camera::spawn_capture(shared, req, open_lock.clone(), Some(mon.clone()), sink.clone()));
+                }
+            }
+        }).ok();
+    }
 
     if args.headless {
         let t0 = Instant::now();
@@ -160,8 +195,9 @@ fn run() -> anyhow::Result<()> {
 
     // ---- Abschluss
     log.write(&format!("ENDE {}", ctx.status_line()));
+    hotplug_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     log.raw("\nZusammenfassung:");
-    for c in &cams {
+    for c in &ctx.cams() {
         let s = c.stats();
         log.raw(&format!("  {:14} {:<28} {}x{} {} {:5.1} fps {} defekt {} Neustarts {}", c.spec.id, s.status.chars().take(28).collect::<String>(), s.width, s.height, s.fourcc, s.fps, diag::mbit(s.bytes_per_s), s.frames_bad, s.reopen));
     }
@@ -182,12 +218,13 @@ fn run() -> anyhow::Result<()> {
         log.flush();
         println!("\nAlles in einer Datei – bitte diese schicken: {}", p.display());
     }
-    for c in &cams {
+    for c in &ctx.cams() {
         c.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     mon.stop();
     syslog.stop();
-    for h in handles {
+    let hs: Vec<_> = std::mem::take(&mut *handles.lock().unwrap());
+    for h in hs {
         let _ = h.join();
     }
     Ok(())

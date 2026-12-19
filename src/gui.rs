@@ -24,9 +24,8 @@ pub struct App {
 
 impl App {
     pub fn new(ctx: Arc<Ctx>, tile_w: u32, duration: f64) -> Self {
-        let n = ctx.cams.len();
         let devs = ctx.mon.devs();
-        let mut app = App { ctx, textures: (0..n).map(|_| None).collect(), tile_w: tile_w as f32, duration, last_text: Instant::now() - Duration::from_secs(10), devs, bus: vec![], power: vec![], diag: vec![], problems: false, tick: 0 };
+        let mut app = App { ctx, textures: Vec::new(), tile_w: tile_w as f32, duration, last_text: Instant::now() - Duration::from_secs(10), devs, bus: vec![], power: vec![], diag: vec![], problems: false, tick: 0 };
         app.refresh_text();
         app
     }
@@ -60,8 +59,12 @@ impl eframe::App for App {
         if self.last_text.elapsed() >= Duration::from_millis(500) {
             self.refresh_text();
         }
-        // Texturen aktualisieren
-        for (i, cam) in self.ctx.cams.iter().enumerate() {
+        // Texturen aktualisieren (Kameraliste kann durch Hot-Plug wachsen)
+        let cams = self.ctx.cams();
+        while self.textures.len() < cams.len() {
+            self.textures.push(None);
+        }
+        for (i, cam) in cams.iter().enumerate() {
             let fr = cam.frame.lock().unwrap();
             if let Some(f) = fr.as_ref() {
                 let need = self.textures[i].as_ref().map(|(_, seq)| *seq != f.seq).unwrap_or(true);
@@ -78,7 +81,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(bg).inner_margin(6.0)).show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    for (i, cam) in self.ctx.cams.iter().enumerate() {
+                    for (i, cam) in cams.iter().enumerate() {
                         let tile_bg = egui::Color32::from_rgb(43, 43, 43);
                         egui::Frame::new().fill(tile_bg).inner_margin(4.0).show(ui, |ui| {
                             ui.set_width(self.tile_w);
@@ -105,8 +108,8 @@ impl eframe::App for App {
                         });
                     }
                 });
-                if self.ctx.cams.is_empty() {
-                    ui.label(egui::RichText::new("Keine passende USB-Kamera gefunden.").size(18.0).color(egui::Color32::WHITE));
+                if cams.is_empty() {
+                    ui.label(egui::RichText::new("Keine passende USB-Kamera gefunden – Kameras/Hub können jetzt angesteckt werden, sie erscheinen automatisch.").size(18.0).color(egui::Color32::WHITE));
                 }
                 ui.add_space(6.0);
                 for l in &self.bus { mono(ui, l, egui::Color32::from_rgb(255, 210, 127), 11.0); }
@@ -122,7 +125,7 @@ impl eframe::App for App {
 }
 
 pub fn run(ctx: Arc<Ctx>, tile_w: u32, duration: f64) -> anyhow::Result<()> {
-    let cols = ctx.cams.len().clamp(1, 3) as f32;
+    let cols = ctx.cams().len().clamp(1, 3) as f32;
     let width = (cols * (tile_w as f32 + 24.0) + 40.0).max(1100.0);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title("USB-Kamera-Test – alle Kameras gleichzeitig").with_inner_size([width, 1000.0]),
