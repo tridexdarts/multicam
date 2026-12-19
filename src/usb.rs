@@ -3,6 +3,8 @@
 //! reservierte Bandbreite), Port-Zustand, Überstrom-Zähler, Autosuspend.
 //! Dazu `UsbMonitor`: pollt die Geräteliste und meldet Trennungen, Neu-Erkennungen, Speed-Fallback.
 
+#[cfg(target_os = "windows")]
+use regex::Regex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -339,14 +341,32 @@ pub struct UsbMonitor {
 #[cfg(target_os = "windows")]
 pub fn windows_pnp_lines() -> Vec<String> {
     let script = r#"$ErrorActionPreference='SilentlyContinue'
-Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'USB\VID_*' } | Sort-Object InstanceId | ForEach-Object { "$($_.Status)|$($_.Problem)|$($_.InstanceId)|$($_.FriendlyName)" }"#;
+$cs = Get-CimInstance Win32_ComputerSystem; $bb = Get-CimInstance Win32_BaseBoard; $bios = Get-CimInstance Win32_BIOS
+"PC|$($cs.Manufacturer) $($cs.Model) | Board $($bb.Manufacturer) $($bb.Product) | BIOS $($bios.SMBIOSBIOSVersion) $($bios.ReleaseDate.ToString('yyyy-MM-dd'))"
+Get-CimInstance Win32_USBController | ForEach-Object { "CTL|$($_.Name)|$($_.DeviceID)|$($_.Status)" }
+Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'USB\VID_*' } | Sort-Object InstanceId | ForEach-Object { "DEV|$($_.Status)|$($_.Problem)|$($_.InstanceId)|$($_.FriendlyName)" }"#;
     let Some(out) = crate::syslog::powershell(script, Duration::from_secs(40)) else {
         return vec!["Windows PnP-Status: nicht abfragbar (PowerShell)".into()];
     };
-    let mut lines = vec!["Windows PnP-Status (Status | Problemcode | Instanz-ID | Name):".to_string()];
+    let mut lines = Vec::new();
+    for l in out.lines() {
+        if let Some(r) = l.strip_prefix("PC|") {
+            lines.push(format!("Rechner: {}", r.trim()));
+        } else if let Some(r) = l.strip_prefix("CTL|") {
+            let f: Vec<&str> = r.splitn(3, '|').collect();
+            if f.len() == 3 {
+                // PCI\VEN_8086&DEV_51ED&SUBSYS_...  ->  Chip 8086:51ed
+                let rx = Regex::new(r"(?i)VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})").unwrap();
+                let chip = rx.captures(f[1]).map(|c| format!(" [Chip {}:{}]", c[1].to_lowercase(), c[2].to_lowercase())).unwrap_or_default();
+                lines.push(format!("USB-Controller: {}{} Status {}", f[0].trim(), chip, f[2].trim()));
+            }
+        }
+    }
+    lines.push("Windows PnP-Status (Status | Problemcode | Instanz-ID | Name):".to_string());
     let mut per_vidpid: HashMap<String, (bool, bool)> = HashMap::new(); // (seriell, portpfad)
     let mut problems = 0;
     for l in out.lines() {
+        let Some(l) = l.strip_prefix("DEV|") else { continue };
         let f: Vec<&str> = l.splitn(4, '|').collect();
         if f.len() < 4 { continue; }
         let (status, problem, inst, name) = (f[0].trim(), f[1].trim(), f[2].trim(), f[3].trim());
