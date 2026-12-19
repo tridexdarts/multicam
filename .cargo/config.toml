@@ -1,0 +1,7 @@
+# Windows: C-Laufzeit (vcruntime140.dll, msvcp140.dll, ucrtbase) statisch einbinden, damit die Exe ohne
+# installiertes "Visual C++ Redistributable" läuft. Gilt auch für die mitkompilierte libusb (cc-Crate liest crt-static).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

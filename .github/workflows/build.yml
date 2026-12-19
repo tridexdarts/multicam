@@ -41,6 +41,13 @@ jobs:
       - name: Smoke-Test (startet ohne Kamera/Fenster)
         shell: bash
         run: ./target/release/${{ matrix.bin }} --version
+      - name: Windows-Exe darf keine VC-Laufzeit-DLLs importieren
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $hits = Select-String -Path target/release/${{ matrix.bin }} -Pattern 'VCRUNTIME140|MSVCP140' -CaseSensitive:$false
+          if ($hits) { Write-Error "Exe haengt noch von der VC-Laufzeit ab (crt-static fehlt)"; exit 1 }
+          Write-Host "OK: keine VCRUNTIME/MSVCP-Abhaengigkeit"
 
       - name: Artefakt benennen
         shell: bash

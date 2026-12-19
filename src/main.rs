@@ -38,10 +38,14 @@ struct Args {
     /// Nach N Sekunden automatisch beenden
     #[arg(long, default_value_t = 0.0)]
     duration: f64,
-    /// Ereignisprotokoll (Trennungen, System-Log, Statuszeilen) anhängen
+    /// Protokolldatei (Standard: multicam_<Datum>_<Uhrzeit>.log neben der ausführbaren Datei).
+    /// Enthält alles: Geräte, Umgebung, Ereignisse, Statuszeilen und den Abschlussbericht.
     #[arg(long)]
     log: Option<PathBuf>,
-    /// Beim Beenden einen Diagnosebericht (Text) schreiben
+    /// Keine Protokolldatei schreiben
+    #[arg(long)]
+    no_log: bool,
+    /// Abschlussbericht zusätzlich als eigene Datei schreiben (steht ohnehin am Ende des Protokolls)
     #[arg(long)]
     report: Option<PathBuf>,
     /// Ohne Fenster laufen (Langzeit-Überwachung beim Kunden)
@@ -55,7 +59,20 @@ struct Args {
     verbose: bool,
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("Fehler: {:#}", e);
+        // Windows per Doppelklick: Konsolenfenster offen halten, sonst ist die Meldung sofort weg.
+        #[cfg(windows)]
+        {
+            eprintln!("Eingabetaste zum Beenden …");
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
+        std::process::exit(1);
+    }
+}
+
+fn run() -> anyhow::Result<()> {
     let args = Args::parse();
 
     #[cfg(target_os = "macos")]
@@ -67,24 +84,39 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    let candidates = if args.list || args.no_log {
+        Vec::new()
+    } else if let Some(p) = &args.log {
+        vec![p.clone()]
+    } else {
+        diag::default_log_candidates()
+    };
+    let log = diag::EventLog::new(candidates, args.headless || args.verbose);
+    log.raw(&format!("multicam {} – {} – Aufruf: {}", env!("CARGO_PKG_VERSION"), diag::os_description(),
+                     std::env::args().skip(1).collect::<Vec<_>>().join(" ")));
+    if let Some(p) = &log.path {
+        println!("Protokoll: {}", p.display());
+    } else if !args.list {
+        println!("Protokoll: nur Konsole");
+    }
+
     let devs = usb::enumerate();
-    println!("USB-Geräte ({}):", devs.len());
+    log.raw(&format!("USB-Geräte ({}):", devs.len()));
     for d in &devs {
         if d.is_root() { continue; }
-        println!("  {:10} {:40} [{}] {}{}{}", d.key, d.product.chars().take(40).collect::<String>(), d.vidpid(), usb::speed_name(d.speed_mbit),
-                 if d.is_hub { ", Hub" } else { "" }, if d.is_video { ", Video" } else { "" });
+        log.raw(&format!("  {:10} {:40} [{}] {}{}{}", d.key, d.product.chars().take(40).collect::<String>(), d.vidpid(), usb::speed_name(d.speed_mbit),
+                 if d.is_hub { ", Hub" } else { "" }, if d.is_video { ", Video" } else { "" }));
     }
     let exclude: HashSet<String> = if args.include_all { HashSet::new() } else { args.exclude.iter().map(|s| s.to_lowercase()).collect() };
     let specs = camera::list_cameras(&devs, &exclude, args.include_all, &args.devices)?;
-    println!("Kameras ({}):", specs.len());
+    log.raw(&format!("Kameras ({}):", specs.len()));
     for s in &specs {
-        println!("  {:14} {:35} USB {} [{}] {}", s.id, s.name.chars().take(35).collect::<String>(), s.usb_key.clone().unwrap_or_else(|| "?".into()), s.vidpid, s.note);
+        log.raw(&format!("  {:14} {:35} USB {} [{}] {}", s.id, s.name.chars().take(35).collect::<String>(), s.usb_key.clone().unwrap_or_else(|| "?".into()), s.vidpid, s.note));
     }
     if args.list {
         return Ok(());
     }
 
-    let log = diag::EventLog::new(args.log.clone(), args.headless || args.verbose);
     let sink = log.sink();
     let cams: Vec<Arc<camera::CamShared>> = specs.into_iter().map(camera::CamShared::new).collect();
     let cam_keys: Vec<String> = cams.iter().filter_map(|c| c.spec.usb_key.clone()).collect();
@@ -97,10 +129,11 @@ fn main() -> anyhow::Result<()> {
     let syslog = syslog::SysLog::start(sink.clone(), mon.hubs.iter().chain(mon.cams.iter()).cloned().collect());
     let ctx = Arc::new(diag::Ctx { cams: cams.clone(), mon: mon.clone(), syslog: syslog.clone(), log: log.clone(), started: Instant::now() });
 
-    println!("\nUmgebung:");
+    log.raw("\nUmgebung:");
     for l in ctx.environment(&mon.devs()) {
-        println!("  {}", l);
+        log.raw(&format!("  {}", l));
     }
+    log.flush();
 
     let open_lock = Arc::new(Mutex::new(()));
     let handles: Vec<_> = cams.iter().map(|c| camera::spawn_capture(c.clone(), (args.width, args.height, args.fps), open_lock.clone(), Some(mon.clone()), sink.clone())).collect();
@@ -119,7 +152,7 @@ fn main() -> anyhow::Result<()> {
         }
         let devs = mon.devs();
         for l in ctx.bus_lines(&devs).iter().chain(ctx.power_lines(&devs).iter()).chain(ctx.diag_lines(&devs, 10).iter()) {
-            println!("{}", l);
+            log.raw(l);
         }
     } else {
         gui::run(ctx.clone(), args.tile_width, args.duration)?;
@@ -127,19 +160,27 @@ fn main() -> anyhow::Result<()> {
 
     // ---- Abschluss
     log.write(&format!("ENDE {}", ctx.status_line()));
-    println!("\nZusammenfassung:");
+    log.raw("\nZusammenfassung:");
     for c in &cams {
         let s = c.stats();
-        println!("  {:14} {:<28} {}x{} {} {:5.1} fps {} defekt {} Neustarts {}", c.spec.id, s.status.chars().take(28).collect::<String>(), s.width, s.height, s.fourcc, s.fps, diag::mbit(s.bytes_per_s), s.frames_bad, s.reopen);
+        log.raw(&format!("  {:14} {:<28} {}x{} {} {:5.1} fps {} defekt {} Neustarts {}", c.spec.id, s.status.chars().take(28).collect::<String>(), s.width, s.height, s.fourcc, s.fps, diag::mbit(s.bytes_per_s), s.frames_bad, s.reopen));
     }
     for l in ctx.diag_lines(&mon.devs(), 5) {
-        println!("  {}", l);
+        log.raw(&format!("  {}", l));
     }
+    let report = ctx.report();
     if let Some(p) = &args.report {
-        match std::fs::write(p, ctx.report()) {
+        match std::fs::write(p, &report) {
             Ok(_) => println!("Diagnosebericht geschrieben: {}", p.display()),
             Err(e) => eprintln!("Bericht nicht schreibbar: {}", e),
         }
+    }
+    // Der vollständige Bericht wandert ans Ende der Protokolldatei (eine Datei für den Kunden).
+    if let Some(p) = &log.path {
+        log.raw(&format!("\n{}\n", "=".repeat(72)));
+        log.raw(&report);
+        log.flush();
+        println!("\nAlles in einer Datei – bitte diese schicken: {}", p.display());
     }
     for c in &cams {
         c.stop.store(true, std::sync::atomic::Ordering::Relaxed);

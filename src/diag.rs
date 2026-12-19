@@ -19,10 +19,29 @@ pub struct EventLog {
 }
 
 impl EventLog {
-    pub fn new(path: Option<PathBuf>, echo: bool) -> Arc<Self> {
-        let file = path.as_ref().and_then(|p| OpenOptions::new().create(true).append(true).open(p).map_err(|e| eprintln!("Protokoll {} nicht schreibbar: {}", p.display(), e)).ok());
-        Arc::new(EventLog { path: path.filter(|_| file.is_some()), echo, file: Mutex::new(file) })
+    /// Öffnet die erste beschreibbare Datei aus `candidates` (anhängend). Leere Liste = nur Konsole.
+    pub fn new(candidates: Vec<PathBuf>, echo: bool) -> Arc<Self> {
+        let mut file = None;
+        let mut path = None;
+        let mut errors = Vec::new();
+        for c in candidates {
+            match OpenOptions::new().create(true).append(true).open(&c) {
+                Ok(f) => {
+                    file = Some(f);
+                    path = Some(c);
+                    break;
+                }
+                Err(e) => errors.push(format!("{}: {}", c.display(), e)),
+            }
+        }
+        if file.is_none() {
+            for e in &errors {
+                eprintln!("Protokoll nicht schreibbar: {}", e);
+            }
+        }
+        Arc::new(EventLog { path, echo, file: Mutex::new(file) })
     }
+    /// Zeitgestempelte Ereigniszeile; auf der Konsole nur bei `echo`.
     pub fn write(&self, line: &str) {
         let s = format!("{} {}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), line);
         if self.echo {
@@ -32,10 +51,41 @@ impl EventLog {
             let _ = writeln!(f, "{}", s);
         }
     }
+    /// Zeile ohne Zeitstempel: immer auf die Konsole und in die Datei (Gerätelisten, Bericht).
+    pub fn raw(&self, line: &str) {
+        println!("{}", line);
+        if let Some(f) = self.file.lock().unwrap().as_mut() {
+            let _ = writeln!(f, "{}", line);
+        }
+    }
+    pub fn flush(&self) {
+        if let Some(f) = self.file.lock().unwrap().as_mut() {
+            let _ = f.flush();
+        }
+    }
     pub fn sink(self: &Arc<Self>) -> Sink {
         let me = self.clone();
         Arc::new(move |s: &str| me.write(s))
     }
+}
+
+/// Standard-Logdatei `multicam_<Datum>_<Uhrzeit>.log`: zuerst neben der ausführbaren Datei, sonst
+/// Arbeitsverzeichnis, Benutzerordner, Temp-Verzeichnis (macOS-Translokation, Program Files ohne Schreibrecht).
+pub fn default_log_candidates() -> Vec<PathBuf> {
+    let name = format!("multicam_{}.log", chrono::Local::now().format("%Y-%m-%d_%H-%M-%S"));
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+        dirs.push(d);
+    }
+    if let Ok(d) = std::env::current_dir() {
+        dirs.push(d);
+    }
+    if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        dirs.push(PathBuf::from(h));
+    }
+    dirs.push(std::env::temp_dir());
+    dirs.dedup();
+    dirs.into_iter().map(|d| d.join(&name)).collect()
 }
 
 pub fn fmt_dur(d: Duration) -> String {

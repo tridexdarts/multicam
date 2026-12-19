@@ -22,7 +22,9 @@ Ein Tag `v1.2.3` erzeugt zusätzlich ein GitHub-Release mit allen vier Dateien.
 
 * **Linux**: `chmod +x multicam-linux-x86_64`. Kamera-Zugriff braucht die Gruppe `video`,
   Kernel-Log die Gruppe `adm` (oder `sudo`).
-* **Windows**: `multicam-windows-x86_64.exe` aus einer Eingabeaufforderung starten (Konsolenausgabe).
+* **Windows**: `multicam-windows-x86_64.exe` per Doppelklick oder aus einer Eingabeaufforderung starten.
+  Die C-Laufzeit ist statisch eingebunden, es wird kein „Visual C++ Redistributable“ benötigt.
+  Bei einem Fehler bleibt das Konsolenfenster offen, bis die Eingabetaste gedrückt wird.
 * **macOS**: Binary ist nicht signiert: einmal `xattr -d com.apple.quarantine multicam-macos-*`,
   dann aus dem Terminal starten; macOS fragt nach der Kamera-Berechtigung.
 
@@ -35,14 +37,21 @@ multicam --width 1280 --height 720
 multicam --devices /dev/video4 /dev/video6      # Linux
 multicam --devices 0 1 2                        # Windows/macOS: Kamera-Index
 multicam --include-all                # Ausschlussliste ignorieren, auch Nicht-USB-Kameras
-multicam --log verlauf.log --report bericht.txt # Ereignisse protokollieren, Bericht beim Beenden
-multicam --headless --log verlauf.log           # ohne Fenster, z. B. beim Kunden über Nacht
+multicam --log /pfad/kunde.log        # Protokoll an anderen Ort (Standard: neben dem Programm)
+multicam --no-log                     # ohne Protokolldatei
+multicam --headless                   # ohne Fenster, z. B. beim Kunden über Nacht
 multicam --duration 30                # nach 30 s automatisch beenden
 ```
 
-Beenden mit `q`, `Esc` oder Fenster schließen (Headless: Strg+C). `--report` schreibt einen
-Textbericht mit Umgebung (Betriebssystem, USB-Controller, Firmware, Seriennummern, Alt-Settings),
-allen Zählern, Ereignissen und der Checkliste, den man direkt vom Kunden schicken lassen kann.
+Beenden mit `q`, `Esc` oder Fenster schließen (Headless: Strg+C).
+
+**Protokoll:** Bei jedem Start entsteht automatisch `multicam_<Datum>_<Uhrzeit>.log` im Ordner der
+ausführbaren Datei (falls dort nicht schreibbar: Arbeitsverzeichnis, Benutzerordner, Temp). Diese eine
+Datei enthält alles, was man vom Kunden braucht: Gerätelisten, Umgebung (Betriebssystem, USB-Controller,
+Firmware, Seriennummern, Alt-Settings), zeitgestempelte Ereignisse (Trennungen, Resets, System-Log),
+Statuszeilen alle 10 s und am Ende den vollständigen Diagnosebericht mit Zählern und Checkliste.
+Der Pfad wird beim Start und beim Beenden auf der Konsole ausgegeben. `--report datei.txt` legt den
+Bericht zusätzlich separat ab.
 
 ## Was die Plattformen liefern
 
@@ -86,8 +95,9 @@ Typische Ursachen, die das Programm sichtbar macht:
 6. **Namenswechsel statt Ausfall**: Kameras ohne Seriennummer bekommen nach jeder Neu-Erkennung eine
    andere Nummer. Software, die auf `/dev/video4` oder Index 0 festnagelt, „sieht“ die Kamera nicht mehr.
 
-Vorgehen beim Kunden: `multicam --headless --log verlauf.log --report bericht.txt` ein paar Stunden
-laufen lassen, Bericht vergleichen mit demselben Aufbau am eigenen PC.
+Vorgehen beim Kunden: Programm starten (bei Bedarf `--headless` für Stunden laufen lassen), danach die
+entstandene `multicam_*.log` aus dem Programmordner schicken lassen und mit demselben Aufbau am eigenen
+PC vergleichen.
 
 ## Befund an diesem Aufbau (19.12.2026)
 
