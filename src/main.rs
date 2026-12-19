@@ -124,7 +124,7 @@ fn run() -> anyhow::Result<()> {
     hubs.sort();
     hubs.dedup();
     log.write(&format!("START Überwachung: Hubs [{}] Kameras [{}]", hubs.join(", "), cam_keys.join(", ")));
-    let interval = if cfg!(target_os = "windows") { Duration::from_secs(2) } else { Duration::from_secs(1) };
+    let interval = Duration::from_secs(1);
     let mon = usb::UsbMonitor::start(devs, hubs, cam_keys, sink.clone(), interval);
     let syslog = syslog::SysLog::start(sink.clone(), mon.hubs.iter().chain(mon.cams.iter()).cloned().collect());
     let ctx = Arc::new(diag::Ctx { cams: cams.clone(), mon: mon.clone(), syslog: syslog.clone(), log: log.clone(), started: Instant::now() });

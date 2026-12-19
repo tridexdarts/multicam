@@ -332,6 +332,48 @@ pub struct UsbMonitor {
     stop: AtomicBool,
 }
 
+/// Windows: Gerätestatus aller USB-Geräte aus dem PnP-Manager (Status OK/Error/Unknown, Problemcode,
+/// Instanz-ID). Erkennt außerdem doppelte Seriennummern: Windows benutzt die Seriennummer als Instanz-ID;
+/// taucht dieselbe VID/PID einmal mit Seriennummer und sonst mit Portpfad (`6&...&0&2`) auf, hat Windows
+/// die Seriennummer als Duplikat verworfen (usbflags IgnoreHWSerNum).
+#[cfg(target_os = "windows")]
+pub fn windows_pnp_lines() -> Vec<String> {
+    let script = r#"$ErrorActionPreference='SilentlyContinue'
+Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like 'USB\VID_*' } | Sort-Object InstanceId | ForEach-Object { "$($_.Status)|$($_.Problem)|$($_.InstanceId)|$($_.FriendlyName)" }"#;
+    let Some(out) = crate::syslog::powershell(script, Duration::from_secs(40)) else {
+        return vec!["Windows PnP-Status: nicht abfragbar (PowerShell)".into()];
+    };
+    let mut lines = vec!["Windows PnP-Status (Status | Problemcode | Instanz-ID | Name):".to_string()];
+    let mut per_vidpid: HashMap<String, (bool, bool)> = HashMap::new(); // (seriell, portpfad)
+    let mut problems = 0;
+    for l in out.lines() {
+        let f: Vec<&str> = l.splitn(4, '|').collect();
+        if f.len() < 4 { continue; }
+        let (status, problem, inst, name) = (f[0].trim(), f[1].trim(), f[2].trim(), f[3].trim());
+        if status != "OK" { problems += 1; }
+        if let Some(rest) = inst.strip_prefix("USB\\") {
+            let mut it = rest.splitn(2, '\\');
+            let hw = it.next().unwrap_or("").to_uppercase();
+            let id = it.next().unwrap_or("");
+            if !hw.contains("&MI_") {
+                let vp = hw.split('&').take(2).collect::<Vec<_>>().join("&");
+                let e = per_vidpid.entry(vp).or_insert((false, false));
+                if id.contains('&') { e.1 = true } else { e.0 = true }
+            }
+        }
+        lines.push(format!("  {:8} {:>3} {} {}", status, problem, inst, name));
+    }
+    if problems > 0 {
+        lines.push(format!("  !! {} USB-Gerät(e) mit Status ungleich OK (Problemcode = Geräte-Manager-Code, z. B. 43 = Gerät gemeldet Fehler, 10 = Start fehlgeschlagen, 28 = kein Treiber)", problems));
+    }
+    for (vp, (ser, port)) in per_vidpid {
+        if ser && port {
+            lines.push(format!("  !! {}: mehrere Geräte mit identischer Seriennummer – Windows hat die Seriennummer verworfen und nutzt den Portpfad (usbflags IgnoreHWSerNum). Gleiche Kameras mit gleicher S/N sind unter Windows eine bekannte Ursache für wechselndes Erkennen.", vp.replace("VID_", "").replace("&PID_", ":").to_lowercase()));
+        }
+    }
+    lines
+}
+
 impl UsbMonitor {
     pub fn start(devs: Vec<UsbDev>, hubs: Vec<String>, cams: Vec<String>, sink: Sink, interval: Duration) -> Arc<Self> {
         let mut meta = HashMap::new();
@@ -411,6 +453,30 @@ impl UsbMonitor {
             };
             let new_states = Self::states_for(&devs, &watched, &meta);
             let mut pending: Vec<(String, String, String, String)> = Vec::new(); // (kind, key, text, counter)
+            // Alle Hubs und Videogeräte vergleichen, auch solche, die beim Start noch nicht da waren
+            // (Kunde steckt den Hub erst später an, Hub taucht kurz auf und verschwindet wieder).
+            {
+                let old_devs = self.inner.lock().unwrap().devs.clone();
+                let interesting = |d: &UsbDev| (d.is_hub && !d.is_root()) || d.is_video;
+                for d in devs.iter().filter(|d| interesting(d)) {
+                    let was = old_devs.iter().find(|o| o.key == d.key && o.address == d.address).is_some();
+                    if !was && !watched.contains(&d.key) {
+                        pending.push(("ERSCHIENEN".into(), d.key.clone(),
+                                      format!("{} [{}] {}, Nr. {}{}", if d.product.is_empty() { "USB-Gerät".into() } else { d.product.clone() }, d.vidpid(),
+                                              speed_name(d.speed_mbit), d.address, if d.is_hub { ", Hub" } else { ", Video" }),
+                                      format!("appear:{}", d.key)));
+                    }
+                }
+                for o in old_devs.iter().filter(|d| interesting(d)) {
+                    let still = devs.iter().any(|d| d.key == o.key && d.address == o.address);
+                    if !still && !watched.contains(&o.key) {
+                        pending.push(("VERSCHWUNDEN".into(), o.key.clone(),
+                                      format!("{} [{}] Nr. {}{}", if o.product.is_empty() { "USB-Gerät".into() } else { o.product.clone() }, o.vidpid(), o.address,
+                                              if o.is_hub { ", Hub – samt allen Geräten dahinter" } else { "" }),
+                                      format!("vanish:{}", o.key)));
+                    }
+                }
+            }
             for k in &watched {
                 let o = old_states.get(k).cloned().unwrap_or_default();
                 let n = new_states.get(k).cloned().unwrap_or_default();
@@ -498,7 +564,7 @@ impl UsbMonitor {
     }
     pub fn any_problem(&self) -> bool {
         let inner = self.inner.lock().unwrap();
-        inner.counts.values().any(|v| *v > 0)
+        inner.counts.iter().any(|(k, v)| *v > 0 && !k.starts_with("appear:"))
     }
 
     pub fn simultaneous_losses(&self, window: Duration) -> u64 {

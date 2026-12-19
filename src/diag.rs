@@ -239,9 +239,9 @@ impl Ctx {
             format!("DIAGNOSE Verbindungsstabilität – läuft seit {} | System-Log: {} | Protokoll: {}", fmt_dur(self.started.elapsed()), k.source(),
                     self.log.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "aus (--no-log)".into())),
             self.chain_line(devs),
-            format!("Seit Start (USB-Poller{}): Hub getrennt {}x, Kameras getrennt {}x, Speed-Fallback {}, Überstrom {}   | System-Log live: Trennungen {}, Enum-Fehler {}, Resets {}, EMI {}, Fehlercodes: {}",
+            format!("Seit Start (USB-Poller{}): Hub getrennt {}x, Kameras getrennt {}x, Speed-Fallback {}, Überstrom {}, sonstige Hubs/Kameras erschienen {}x / verschwunden {}x   | System-Log live: Trennungen {}, Enum-Fehler {}, Resets {}, EMI {}, Fehlercodes: {}",
                     if m.poll_errors() > 0 { format!(", {} Abfragefehler", m.poll_errors()) } else { String::new() },
-                    m.count("disconnect", &m.hubs), m.count("disconnect", &m.cams), m.total("speed"), m.total("overcurrent"),
+                    m.count("disconnect", &m.hubs), m.count("disconnect", &m.cams), m.total("speed"), m.total("overcurrent"), m.total("appear"), m.total("vanish"),
                     k.count("trennung", true), k.count("enum_fehler", true), k.count("reset", true), k.count("emi", true), k.errno_summary(true)),
             if cfg!(target_os = "linux") {
                 format!("Seit Boot (System-Log): Hub getrennt {}x, Kameras getrennt {}x, Enum-Fehler {}, Resets {}, Speed-Fallback {}, EMI {}, Überstrom {}, Fehlercodes: {}",
@@ -318,6 +318,8 @@ impl Ctx {
                 None => out.push(format!("{}: NICHT VORHANDEN", k)),
             }
         }
+        #[cfg(target_os = "windows")]
+        out.extend(usb::windows_pnp_lines());
         for c in &self.cams {
             let s = c.stats();
             out.push(format!("{} \"{}\" -> USB {} {} | Formate: {}", c.spec.id, c.spec.name, c.spec.usb_key.clone().unwrap_or_else(|| "?".into()), c.spec.note, if s.formats.is_empty() { "?" } else { &s.formats }));
