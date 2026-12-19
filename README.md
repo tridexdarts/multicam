@@ -53,6 +53,12 @@ Statuszeilen alle 10 s und am Ende den vollständigen Diagnosebericht mit Zähle
 Der Pfad wird beim Start und beim Beenden auf der Konsole ausgegeben. `--report datei.txt` legt den
 Bericht zusätzlich separat ab.
 
+Hinweis zu Windows-Ereignissen: „requires further installation“ (Kernel-PnP 411/430) ist ein normaler
+Zwischenschritt der Treibereinrichtung direkt nach dem Anstecken und wird als *install* (kein Fehler)
+geführt. Echte Enumerationsfehler erkennt man an Pseudo-Geräten wie `VID_0000&PID_0002`,
+`DEVICE_DESCRIPTOR_FAILURE` oder „Unbekanntes USB-Gerät“; diese zählen als *enum_fehler*.
+Schnittstellen zusammengesetzter Geräte (`MI_00`) werden nicht doppelt gezählt.
+
 ## Was die Plattformen liefern
 
 | Merkmal | Linux | Windows | macOS |
@@ -62,7 +68,7 @@ Bericht zusätzlich separat ab.
 | Aktiv reservierte Isochron-Bandbreite | ja (sysfs) | nur Maximum laut Deskriptor | nur Maximum laut Deskriptor |
 | Trennungen/Neu-Erkennungen (USB-Poller) | ja, 1 s | ja, 2 s | ja, 1 s |
 | Port-Zustand, Überstrom-Zähler, Autosuspend | ja | nein | nein |
-| System-Log | journalctl seit Boot + live | Kernel-PnP-Ereignisprotokoll (10 s) | `log show/stream` (Kernel, USB) |
+| System-Log | journalctl seit Boot + live | Kernel-PnP-Konfigurationslog + USB-Warnungen/-Fehler im System-Log (alle 10 s) | `log show/stream` (Kernel, USB) |
 | Zuordnung Kamera -> USB-Gerät | exakt (sysfs) | über VID/PID und Seriennummer | über Location-ID |
 
 Windows- und macOS-Pfade sind implementiert, aber nur Linux wurde auf echter Hardware getestet.

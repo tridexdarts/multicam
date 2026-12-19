@@ -275,12 +275,12 @@ impl SysLog {
 
     #[cfg(target_os = "windows")]
     fn load_history(&self) {
-        let script = r#"$ErrorActionPreference='SilentlyContinue'
+        let script = format!(r#"$ErrorActionPreference='SilentlyContinue'
 $boot=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime
-Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Kernel-PnP/Configuration'; StartTime=$boot} -MaxEvents 2000 | Sort-Object TimeCreated | ForEach-Object { "$($_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'))|$($_.Id)|$($_.Message -replace '\r?\n',' ')" }"#;
-        match powershell(script, Duration::from_secs(90)) {
+{}"#, win_query("$boot", 2000));
+        match powershell(&script, Duration::from_secs(120)) {
             Some(out) => {
-                self.inner.lock().unwrap().source = Some("Windows-Ereignisprotokoll Kernel-PnP (seit Boot, alle 10 s)".into());
+                self.inner.lock().unwrap().source = Some("Windows-Ereignisprotokoll Kernel-PnP + System/USB (seit Boot, alle 10 s)".into());
                 for line in out.lines() {
                     self.ingest_windows(line, false);
                 }
@@ -303,8 +303,7 @@ Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Kernel-PnP/Configurat
             std::thread::sleep(Duration::from_secs(10));
             let since = last.format("%Y-%m-%d %H:%M:%S").to_string();
             last = chrono::Local::now();
-            let script = format!(r#"$ErrorActionPreference='SilentlyContinue'
-Get-WinEvent -FilterHashtable @{{LogName='Microsoft-Windows-Kernel-PnP/Configuration'; StartTime=[datetime]'{since}'}} -MaxEvents 200 | Sort-Object TimeCreated | ForEach-Object {{ "$($_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'))|$($_.Id)|$($_.Message -replace '\r?\n',' ')" }}"#);
+            let script = format!("$ErrorActionPreference='SilentlyContinue'\n{}", win_query(&format!("[datetime]'{}'", since), 200));
             if let Some(out) = powershell(&script, Duration::from_secs(60)) {
                 for line in out.lines() {
                     self.ingest_windows(line, true);
@@ -313,26 +312,48 @@ Get-WinEvent -FilterHashtable @{{LogName='Microsoft-Windows-Kernel-PnP/Configura
         }
     }
 
+    /// Zeilenformat: `PNP|ts|id|msg` (Kernel-PnP/Configuration) oder `SYS|ts|id|provider|msg` (System-Log,
+    /// nur Warnungen/Fehler der USB-Treiber).
     #[cfg(target_os = "windows")]
     fn ingest_windows(&self, line: &str, live: bool) {
-        let mut parts = line.splitn(3, '|');
-        let (ts, id, msg) = match (parts.next(), parts.next(), parts.next()) {
-            (Some(t), Some(i), Some(m)) => (t.trim(), i.trim(), m.trim()),
-            _ => return,
-        };
-        if !msg.contains("USB\\") && !msg.contains("USB#") {
-            return;
+        let mut parts = line.splitn(5, '|');
+        let kind = parts.next().unwrap_or("").trim();
+        match kind {
+            "PNP" => {
+                let (ts, id, msg) = match (parts.next(), parts.next(), parts.next()) {
+                    (Some(t), Some(i), Some(m)) => (t.trim(), i.trim(), m.trim()),
+                    _ => return,
+                };
+                if !msg.contains("USB\\") && !msg.contains("USB#") {
+                    return;
+                }
+                let Some((cat, dev, text)) = win_pnp_classify(id, msg) else { return };
+                self.record(&win_ts(ts), vec![cat.to_string()], dev, &text, None, live);
+            }
+            "SYS" => {
+                let (ts, id, prov, msg) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                    (Some(t), Some(i), Some(p), Some(m)) => (t.trim(), i.trim(), p.trim(), m.trim()),
+                    _ => return,
+                };
+                let low = msg.to_lowercase();
+                let cat = if low.contains("descriptor") || low.contains("not recognized") || low.contains("nicht erkannt") || low.contains("enumerat") {
+                    "enum_fehler"
+                } else if low.contains("over current") || low.contains("overcurrent") || low.contains("überstrom") {
+                    "ueberstrom"
+                } else if low.contains("reset") {
+                    "reset"
+                } else if low.contains("surprise") || low.contains("removed") || low.contains("entfernt") {
+                    "trennung"
+                } else {
+                    "xhci"
+                };
+                let rx = Regex::new(r"(?i)USB\\VID_([0-9A-F]{4})&PID_([0-9A-F]{4})").unwrap();
+                let dev = rx.captures(msg).map(|c| format!("{}:{}", c[1].to_lowercase(), c[2].to_lowercase()));
+                let text = format!("{} (Ereignis {}): {}", prov.trim_start_matches("Microsoft-Windows-"), id, msg.chars().take(160).collect::<String>());
+                self.record(&win_ts(ts), vec![cat.to_string()], dev, &text, None, live);
+            }
+            _ => {}
         }
-        let cat = match id {
-            "410" => "neu",
-            "420" => "trennung",
-            "411" | "412" | "430" | "441" | "442" => "enum_fehler",
-            _ => return,
-        };
-        let rx = Regex::new(r"(?i)USB\\VID_([0-9A-F]{4})&PID_([0-9A-F]{4})[^ ]*").unwrap();
-        let dev = rx.find(msg).map(|m| m.as_str().to_string());
-        let ts_short = if ts.len() >= 19 { ts[11..19].to_string() } else { ts.to_string() };
-        self.record(&ts_short, vec![cat.to_string()], dev, msg, None, live);
     }
 
     #[cfg(target_os = "macos")]
@@ -413,6 +434,62 @@ Get-WinEvent -FilterHashtable @{{LogName='Microsoft-Windows-Kernel-PnP/Configura
     fn live(&self) {}
 }
 
+/// PowerShell-Abfrage: Kernel-PnP-Konfigurationslog (alle USB-Gerätestarts/-entfernungen) plus Warnungen und
+/// Fehler der USB-Treiber im System-Log. `since` ist ein PowerShell-Ausdruck für den Startzeitpunkt.
+#[cfg(target_os = "windows")]
+fn win_query(since: &str, max: usize) -> String {
+    format!(r#"Get-WinEvent -FilterHashtable @{{LogName='Microsoft-Windows-Kernel-PnP/Configuration'; StartTime={since}}} -MaxEvents {max} | Sort-Object TimeCreated | ForEach-Object {{ "PNP|$($_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'))|$($_.Id)|$($_.Message -replace '\r?\n',' ')" }}
+Get-WinEvent -FilterHashtable @{{LogName='System'; Level=@(1,2,3); StartTime={since}}} -MaxEvents {max} | Where-Object {{ $_.ProviderName -match 'USB|usbhub|xhci|UserPnp|Kernel-PnP' }} | Sort-Object TimeCreated | ForEach-Object {{ "SYS|$($_.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss'))|$($_.Id)|$($_.ProviderName)|$($_.Message -replace '\r?\n',' ')" }}"#)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn win_ts(ts: &str) -> String {
+    if ts.len() >= 19 { ts[11..19].to_string() } else { ts.to_string() }
+}
+
+/// Kernel-PnP-Ereignis einordnen. Liefert (Kategorie, Gerätekennung, Kurztext) oder None zum Ignorieren.
+/// 410 = gestartet, 420 = entfernt, 411/430 = "requires further installation" (normaler Zwischenschritt
+/// der Treibereinrichtung, kein Fehler), 441/442 = Treiber nicht migriert (nach Windows-Update, kein Fehler).
+/// Echte Enumerationsfehler erkennt Windows an Pseudo-Geräten: VID_0000, DEVICE_DESCRIPTOR_FAILURE,
+/// SET_ADDRESS_FAILURE, RESET_FAILURE, UNKNOWN ("Unbekanntes USB-Gerät").
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn win_pnp_classify(id: &str, msg: &str) -> Option<(&'static str, Option<String>, String)> {
+    let inst_rx = Regex::new(r"(?i)USB\\([A-Z0-9_&]+)\\([A-Za-z0-9&]+)").unwrap();
+    let caps = inst_rx.captures(msg)?;
+    let hw = caps[1].to_uppercase();
+    let inst = caps[2].to_string();
+    let vidpid_rx = Regex::new(r"VID_([0-9A-F]{4})&PID_([0-9A-F]{4})").unwrap();
+    let vidpid = vidpid_rx.captures(&hw).map(|c| format!("{}:{}", c[1].to_lowercase(), c[2].to_lowercase()));
+    let mi = Regex::new(r"MI_([0-9A-F]{2})").unwrap().captures(&hw).map(|c| format!(" If{}", u8::from_str_radix(&c[1], 16).unwrap_or(0)));
+    let failure = hw.contains("VID_0000") || hw.contains("FAILURE") || hw.contains("UNKNOWN");
+    // Port am Hub steht als letzte Zahl der Instanz-ID (z. B. 6&d3fc675&0&2 -> Port 2), nur beim Elterngerät.
+    let port = if mi.is_none() { inst.rsplit('&').next().filter(|p| !p.is_empty() && p.len() <= 2).map(|p| format!(" Port {}", p)) } else { None };
+    let service = Regex::new(r"Service:\s*(\S+)").unwrap().captures(msg).map(|c| c[1].to_string()).filter(|s| s != "Lower");
+    let name = match (&vidpid, failure) {
+        (_, true) => format!("Pseudo-Gerät {}", hw),
+        (Some(v), _) => v.clone(),
+        (None, _) => hw.clone(),
+    };
+    let dev_key = Some(format!("{}{}{}", name, mi.clone().unwrap_or_default(), port.clone().unwrap_or_default()));
+    let what = match id {
+        "410" if failure => ("enum_fehler", "Enumeration fehlgeschlagen (Windows legt Pseudo-Gerät an)"),
+        "410" => ("neu", "gestartet"),
+        "420" => ("trennung", "entfernt"),
+        "400" => return None,
+        "411" | "430" if failure => ("enum_fehler", "Enumeration fehlgeschlagen, Treiber nicht einrichtbar"),
+        "411" | "430" => ("install", "Treibereinrichtung noch nicht abgeschlossen (normal direkt nach dem Anstecken)"),
+        "441" | "442" => ("install", "Treiber nicht migriert (nach Windows-Update, Neueinrichtung)"),
+        _ => return None,
+    };
+    // Schnittstellen (MI_xx) eines zusammengesetzten Geräts nicht doppelt als Trennung/Neu zählen.
+    if mi.is_some() && (what.0 == "neu" || what.0 == "trennung") {
+        return None;
+    }
+    let text = format!("{}{}{} {}{}", name, mi.unwrap_or_default(), port.unwrap_or_default(), what.1,
+                       service.map(|s| format!(" [{}]", s)).unwrap_or_default());
+    Some((what.0, dev_key, text))
+}
+
 /// PowerShell-Skript über stdin ausführen (keine Quoting-Probleme), stdout als Text.
 #[cfg(target_os = "windows")]
 pub fn powershell(script: &str, timeout: Duration) -> Option<String> {
@@ -452,4 +529,38 @@ fn which(name: &str) -> bool {
 #[allow(dead_code)]
 pub fn powershell(_script: &str, _timeout: Duration) -> Option<String> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pnp_events_realtek() {
+        let m411 = r"Device USB\VID_0BDA&PID_5844&MI_00\7&3390689c&0&0000 requires further installation.";
+        let (cat, dev, text) = win_pnp_classify("411", m411).unwrap();
+        assert_eq!(cat, "install");
+        assert_eq!(dev.as_deref(), Some("0bda:5844 If0"));
+        assert!(text.starts_with("0bda:5844 If0 Treibereinrichtung"), "{}", text);
+
+        let m410_if = r"Device USB\VID_0BDA&PID_5844&MI_00\7&18adf7ef&0&0000 was started.  Driver Name: usbvideo.inf Class GUID: {ca3e7ab9-b4c3-4ae6-8251-579ef933890f} Service: usbvideo Lower Filters: WdmCompanionFilter Upper Filters:";
+        assert!(win_pnp_classify("410", m410_if).is_none(), "Schnittstellen nicht doppelt zählen");
+
+        let m410 = r"Device USB\VID_0BDA&PID_5844\6&d3fc675&0&2 was started.  Driver Name: usb.inf Class GUID: {36fc9e60-c465-11cf-8056-444553540000} Service: usbccgp Lower Filters:  Upper Filters:";
+        let (cat, dev, text) = win_pnp_classify("410", m410).unwrap();
+        assert_eq!(cat, "neu");
+        assert_eq!(dev.as_deref(), Some("0bda:5844 Port 2"));
+        assert_eq!(text, "0bda:5844 Port 2 gestartet [usbccgp]");
+
+        let m420 = r"Device USB\VID_0BDA&PID_5844\6&d3fc675&0&4 was deleted.";
+        assert_eq!(win_pnp_classify("420", m420).unwrap().0, "trennung");
+
+        let fail = r"Device USB\VID_0000&PID_0002\6&d3fc675&0&2 was started.  Driver Name: usb.inf Service: Lower Filters:";
+        let (cat, _, text) = win_pnp_classify("410", fail).unwrap();
+        assert_eq!(cat, "enum_fehler");
+        assert!(text.contains("Pseudo-Gerät VID_0000&PID_0002"), "{}", text);
+        let fail2 = r"Device USB\DEVICE_DESCRIPTOR_FAILURE\5&1a2b3c&0&3 requires further installation.";
+        assert_eq!(win_pnp_classify("411", fail2).unwrap().0, "enum_fehler");
+        assert_eq!(win_ts("2026-12-19 04:47:10"), "04:47:10");
+    }
 }

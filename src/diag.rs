@@ -237,15 +237,21 @@ impl Ctx {
         let k = &self.syslog;
         let mut out = vec![
             format!("DIAGNOSE Verbindungsstabilität – läuft seit {} | System-Log: {} | Protokoll: {}", fmt_dur(self.started.elapsed()), k.source(),
-                    self.log.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "aus (--log DATEI)".into())),
+                    self.log.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "aus (--no-log)".into())),
             self.chain_line(devs),
             format!("Seit Start (USB-Poller{}): Hub getrennt {}x, Kameras getrennt {}x, Speed-Fallback {}, Überstrom {}   | System-Log live: Trennungen {}, Enum-Fehler {}, Resets {}, EMI {}, Fehlercodes: {}",
                     if m.poll_errors() > 0 { format!(", {} Abfragefehler", m.poll_errors()) } else { String::new() },
                     m.count("disconnect", &m.hubs), m.count("disconnect", &m.cams), m.total("speed"), m.total("overcurrent"),
                     k.count("trennung", true), k.count("enum_fehler", true), k.count("reset", true), k.count("emi", true), k.errno_summary(true)),
-            format!("Seit Boot (System-Log): Hub getrennt {}x, Kameras getrennt {}x, Enum-Fehler {}, Resets {}, Speed-Fallback {}, EMI {}, Überstrom {}, Fehlercodes: {}",
-                    k.dev_count("trennung", &m.hubs, false), k.dev_count("trennung", &m.cams, false), k.count("enum_fehler", false), k.count("reset", false),
-                    k.count("speed_fallback", false), k.count("emi", false), k.count("ueberstrom", false), k.errno_summary(false)),
+            if cfg!(target_os = "linux") {
+                format!("Seit Boot (System-Log): Hub getrennt {}x, Kameras getrennt {}x, Enum-Fehler {}, Resets {}, Speed-Fallback {}, EMI {}, Überstrom {}, Fehlercodes: {}",
+                        k.dev_count("trennung", &m.hubs, false), k.dev_count("trennung", &m.cams, false), k.count("enum_fehler", false), k.count("reset", false),
+                        k.count("speed_fallback", false), k.count("emi", false), k.count("ueberstrom", false), k.errno_summary(false))
+            } else {
+                format!("Seit Boot (System-Log): USB-Geräte entfernt {}x, neu gestartet {}x, Enum-Fehler {}, Resets {}, Überstrom {}, Treiber-Einrichtungsschritte {} (kein Fehler)",
+                        k.count("trennung", false), k.count("neu", false), k.count("enum_fehler", false), k.count("reset", false),
+                        k.count("ueberstrom", false), k.count("install", false))
+            },
         ];
         let streams: Vec<String> = self.cams.iter().map(|c| {
             let s = c.stats();
